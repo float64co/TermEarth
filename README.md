@@ -2,8 +2,6 @@
 
 TermEarth is a terminal planet simulator written in C with ncurses. You start with a barren world and guide it from the first microbes through plants, animals and rival civilizations, steering the climate and geology as you go. The map fills your whole terminal and resizes with it. ![TermEarth screenshot](screenshot.png)
 
-Created by Luke Brooks.
-
 ## Features
 
 - **Living world:** procedurally generated continents that wrap east to west, with eight biomes (water, ice, tundra, desert, grassland, forest, jungle, mountain). Climate comes from latitude, altitude, CO2, sunlight and ice cover.
