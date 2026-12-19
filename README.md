@@ -1,6 +1,9 @@
 # TermEarth
 
-TermEarth is a terminal planet simulator written in C with ncurses. You start with a barren world and guide it from the first microbes through plants, animals and rival civilizations, steering the climate and geology as you go. The map fills your whole terminal and resizes with it. ![TermEarth screenshot](screenshot.png)
+TermEarth is a terminal planet simulator written in C with ncurses. You start with a barren world and guide it from the first microbes through plants, animals and rival civilizations, steering the climate and geology as you go. The map fills your whole terminal and resizes with it. 
+
+![TermEarth screenshot](screenshot1.png)
+![TermEarth screenshot](screenshot2.png)
 
 ## Features
 
