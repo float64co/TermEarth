@@ -15,7 +15,7 @@
 #include <math.h>
 #include <time.h>
 
-#define VERSION "0.0.2"
+#define VERSION "0.0.3"
 #define MAXW 400
 #define MAXH 120
 #define PW 22   /* tools panel width */
@@ -52,10 +52,13 @@ static float life[MAXH][MAXW], herb[MAXH][MAXW], carn[MAXH][MAXW], civ[MAXH][MAX
 static short psp[MAXH][MAXW], hsp[MAXH][MAXW], csp[MAXH][MAXW];   /* species per layer, -1 none */
 static short civo[MAXH][MAXW];                                /* owning nation, -1 none */
 static unsigned char biome[MAXH][MAXW];
+enum { SP_NONE, SP_MEGA, SP_RESERVE };
+static unsigned char special[MAXH][MAXW];     /* megacities and conservation reserves */
 
 typedef struct {
     char genus[24], latin[48], common[56], parent_name[56];
     int used, alive, kind, hab, born_civ, died_civ;
+    int how, owner;      /* how: 0 wild, 1 domesticated, 2 engineered, 3 invasive pest; owner: the nation behind it */
     float opt_t, tol, opt_m, size;
     double born, died;
     long born_tick, died_tick;
@@ -71,6 +74,12 @@ typedef struct {
     double tech, pop, founded;
     int cells, conquests, losses, hy, hx;
     int nukes, reclaimed, flooded, enemy;   /* nukes launched, cells raised from sea, enemy cells sunk, last attacker */
+    float cult, space;                      /* culture (0..1, drifts) and space-programme progress (0..100) */
+    int ally, truce, truce_until, contact;  /* alliance, truce partner and expiry tick, last neighbour met */
+    int plague, immune, plagues, released;  /* plague ticks left, immunity ticks left, outbreaks survived, plagues unleashed */
+    int shield, orbital, intercepted;       /* missile-defence network, self-sufficient in orbit, nukes shot down */
+    int megas, reserves, domest, engineered, pests, exterminated;
+    int stolen, caught, voyages, flattened, ranges, storms;
 } Nation;
 static Nation *nat = NULL;      /* grows on demand: any number of nations */
 static int nnats = 0, natcap = 0;
@@ -146,7 +155,7 @@ static void new_game(unsigned seed) {
     memset(&G, 0, sizeof G);
     srand(seed);
     memset(life, 0, sizeof life); memset(herb, 0, sizeof herb);
-    memset(carn, 0, sizeof carn); memset(civ, 0, sizeof civ);
+    memset(carn, 0, sizeof carn); memset(civ, 0, sizeof civ); memset(special, 0, sizeof special);
     memset(psp, 0xff, sizeof psp); memset(hsp, 0xff, sizeof hsp);
     memset(csp, 0xff, sizeof csp); memset(civo, 0xff, sizeof civo);
     memset(sp, 0, sizeof sp); if (nat) memset(nat, 0, sizeof *nat * natcap); nnats = 0; nsp = 0;
@@ -306,7 +315,7 @@ static int alloc_species(void) {
 /* commit a prepared species into a slot; returns its index or -1 */
 static int commit_species(Species *t, const Species *parent) {
     t->used = 1; t->alive = 1; t->born = G.age; t->born_civ = G.stage == ST_CIV;
-    t->born_tick = G.tick; t->ncells = 0;
+    t->born_tick = G.tick; t->ncells = 0; t->how = 0; t->owner = -1;
     finalize_names(t, parent);
     t->parent_name[0] = 0;
     if (parent) snprintf(t->parent_name, sizeof t->parent_name, "%s", parent->common);
@@ -646,12 +655,14 @@ static int new_nation(const Nation *parent) {
     }
     Nation *n = &nat[nnats];
     memset(n, 0, sizeof *n);
-    n->used = n->active = 1; n->enemy = -1;
+    n->used = n->active = 1; n->enemy = -1; n->ally = n->truce = n->contact = -1;
     if (parent) {
         n->sci = (float)clampd(pc.sci + rsym() * 0.15, 0.6, 1.5); n->agg = (float)clampd(pc.agg + rsym() * 0.2, 0, 1);
         n->grow = (float)clampd(pc.grow + rsym() * 0.15, 0.7, 1.4); n->green = (float)clampd(pc.green + rsym() * 0.2, 0.4, 1.5);
         n->tech = pc.tech * 0.85;
+        n->cult = (float)clampd(pc.cult + rsym() * 0.25, 0, 1);
     } else {
+        n->cult = (float)frand();
         n->sci = (float)(0.7 + frand() * 0.8); n->agg = (float)frand();
         n->grow = (float)(0.7 + frand() * 0.7); n->green = (float)(0.4 + frand() * 1.1);
         n->tech = 1;
@@ -711,6 +722,20 @@ static int try_found(double min_life, int spacing) {
 #define TECH_LAND    70    /* land reclamation */
 #define TECH_FLOOD   80    /* sinking enemy coasts (aggressive nations) */
 #define TECH_NUKES   90    /* nuclear weapons (aggressive nations) */
+#define TECH_DOM      8    /* domestication */
+#define TECH_SEA     18    /* naval voyaging */
+#define TECH_DIPLO   25    /* alliances and treaties */
+#define TECH_RESERVE 30    /* conservation reserves (nature-loving nations) */
+#define TECH_SPY     40    /* espionage */
+#define TECH_MEGA    50    /* megacities */
+#define TECH_TERRA   55    /* mountain terraforming */
+#define TECH_GEN     65    /* genetic engineering */
+#define TECH_BIOWAR  70    /* engineered plagues (aggressive nations) */
+#define TECH_PEST    72    /* invasive species (aggressive nations) */
+#define TECH_WEATHER 75    /* weather weapons (aggressive nations) */
+#define TECH_SPACE   78    /* space programme */
+#define TECH_EXTINCT 82    /* deliberate extinction */
+#define TECH_SHIELD  85    /* nuclear interception network */
 
 static int random_cell_of(int o, int *ry, int *rx) {
     for (int t = 0; t < 100; t++) {
@@ -720,26 +745,42 @@ static int random_cell_of(int o, int *ry, int *rx) {
     return 0;
 }
 
-/* a random cell held by some other active nation; if near is set, one next to (y0,x0)'s neighbourhood */
+static int friendly(int a, int b) {
+    if (a < 0 || b < 0 || a >= nnats || b >= nnats) return 0;
+    return nat[a].ally == b || nat[b].ally == a ||
+           (nat[a].truce == b && G.tick < nat[a].truce_until) || (nat[b].truce == a && G.tick < nat[b].truce_until);
+}
+
+/* a random cell held by some other active nation that is not a friend */
 static int enemy_cell(int o, int *ry, int *rx) {
     for (int t = 0; t < 120; t++) {
         int y = rand() % H, x = rand() % W, p = civo[y][x];
-        if (p >= 0 && p != o && nat[p].active && civ[y][x] > 0.05) { *ry = y; *rx = x; return p; }
+        if (p >= 0 && p != o && nat[p].active && civ[y][x] > 0.05 && !friendly(o, p)) { *ry = y; *rx = x; return p; }
     }
     return -1;
 }
 
 static void nuke(int o, int p, int ty, int tx) {
     Nation *N = &nat[o], *P = &nat[p];
+    N->nukes++; G.nukes++; P->enemy = o;
+    if (P->ally >= 0 && P->ally != o && nat[P->ally].active) nat[P->ally].enemy = o;     /* allies take the victim's side */
+    double ic = 0;
+    if (P->shield) ic = 0.55 + fmin(0.35, (P->tech - TECH_SHIELD) * 0.01);
+    else if (P->ally >= 0 && nat[P->ally].active && nat[P->ally].shield) ic = 0.4;
+    if (frand() < ic) {
+        P->intercepted++;
+        say("%s's missile defences shoot down a nuclear strike from %s!", P->name, N->name);
+        return;
+    }
     for (int dy = -2; dy <= 2; dy++)
         for (int dx = -2; dx <= 2; dx++) {
             int y = ty + dy; if (y < 0 || y >= H) continue;
             int x = wrapx(tx + dx);
             civ[y][x] = 0; civo[y][x] = -1;
+            if (special[y][x] == SP_MEGA) special[y][x] = SP_NONE;
             life[y][x] *= 0.15f; herb[y][x] *= 0.15f; carn[y][x] *= 0.15f;
         }
     P->tech = fmax(1.0, P->tech - 3);
-    P->enemy = o; N->nukes++; G.nukes++;
     G.winter = fmin(25.0, G.winter + 3.0);
     say("%s launches nuclear weapons at %s!", N->name, P->name);
 }
@@ -801,10 +842,290 @@ static void nation_powers(int i) {
     }
 }
 
+
+static void poke(int y0, int x0, int r, float dh);
+
+/* ---------- the wider toolbox of advanced nations ---------- */
+static const char *CULTURE[] = {"Seafaring", "Pastoral", "Martial", "Mercantile", "Devout", "Artisan", "Nomadic", "Philosophic"};
+static const char *culture_word(double c) { int k = (int)(c * 8); return CULTURE[k < 0 ? 0 : k > 7 ? 7 : k]; }
+
+static void infect(int p, int from) {
+    Nation *P = &nat[p];
+    if (P->plague || P->immune) return;
+    P->plague = 150;
+    if (from >= 0) say("A plague spreads from %s to %s!", nat[from].name, P->name);
+}
+
+static void update_reserves(void) {
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            if (special[y][x] != SP_RESERVE) continue;
+            if (psp[y][x] >= 0 && life[y][x] < 0.6f) life[y][x] += 0.02f;
+            if (hsp[y][x] >= 0 && herb[y][x] < 0.35f) herb[y][x] += 0.01f;
+            if (csp[y][x] >= 0 && carn[y][x] < 0.25f) carn[y][x] += 0.005f;
+        }
+}
+
+/* wipe a species out wherever it is not sheltered by a reserve */
+static void extinguish(int s) {
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            if (special[y][x] == SP_RESERVE) continue;
+            if (psp[y][x] == s) { psp[y][x] = -1; life[y][x] = 0; }
+            if (hsp[y][x] == s) { hsp[y][x] = -1; herb[y][x] = 0; }
+            if (csp[y][x] == s) { csp[y][x] = -1; carn[y][x] = 0; }
+        }
+}
+
+/* breed a new plant or herbivore from something living in nation o's land (how: 2 crop or livestock, 3 pest) */
+static int engineer(int o, int how, int *py, int *px) {
+    for (int t = 0; t < 40; t++) {
+        int y, x;
+        if (!random_cell_of(o, &y, &x)) return -1;
+        int s = -1;
+        if (frand() < 0.5 && hsp[y][x] >= 0 && herb[y][x] > 0.1) s = hsp[y][x];
+        else if (psp[y][x] >= 0 && life[y][x] > 0.1) s = psp[y][x];
+        if (s < 0 || !sp[s].alive || (sp[s].kind != K_PLANT && sp[s].kind != K_HERB)) continue;
+        if (how == 3 && sp[s].hab == HB_WATER) continue;
+        Species c = sp[s], par = sp[s];
+        c.tol = (float)fmin(34, c.tol + (how == 3 ? 8 : 4));
+        c.size = (float)fmin(1.0, c.size + 0.08);
+        c.opt_t += (temp_[y][x] - c.opt_t) * 0.5f;
+        c.opt_m += (moist[y][x] - c.opt_m) * 0.3f;
+        int idx = commit_species(&c, &par);
+        if (idx < 0) return -1;
+        sp[idx].how = how; sp[idx].owner = o;
+        *py = y; *px = x;
+        return idx;
+    }
+    return -1;
+}
+
+static int space_guardian(void) {
+    int best = -1;
+    for (int i = 0; i < nnats; i++)
+        if (nat[i].active && nat[i].space >= 60 && (best < 0 || nat[i].space > nat[best].space)) best = i;
+    return best;
+}
+
+static void nation_actions(int i) {
+    Nation *N = &nat[i];
+    double T = N->tech;
+    int y, x, ey, ex, p;
+
+    N->cult = (float)clampd(N->cult + rsym() * 0.008, 0, 1);               /* cultural drift */
+
+    /* alliances, treaties, betrayal and unification */
+    if (N->ally >= 0 && (!nat[N->ally].active || nat[N->ally].ally != i)) N->ally = -1;
+    if (N->ally >= 0) {
+        Nation *A = &nat[N->ally];
+        int a = N->ally;
+        if (fabs(N->cult - A->cult) > 0.55 || (N->agg > 0.7 && frand() < 0.002)) {
+            say("%s breaks its alliance with %s!", N->name, A->name);
+            if (N->agg > 0.5) A->enemy = i;
+            A->ally = -1; N->ally = -1;
+        } else if (N->contact == a && N->cells >= A->cells && fabs(N->cult - A->cult) < 0.08 && frand() < 0.004) {
+            for (int yy = 0; yy < H; yy++) for (int xx = 0; xx < W; xx++) if (civo[yy][xx] == a) civo[yy][xx] = (short)i;
+            N->tech = fmax(N->tech, A->tech);
+            A->active = 0; A->ally = -1; N->ally = -1;
+            say("%s and %s unite as a single nation.", N->name, A->name);
+        }
+    } else if (T >= TECH_DIPLO && frand() < 0.01) {
+        p = enemy_cell(i, &ey, &ex);
+        if (p >= 0 && nat[p].tech >= TECH_DIPLO && N->enemy != p && nat[p].enemy != i) {
+            Nation *P = &nat[p];
+            if (P->ally < 0 && N->agg < 0.7 && P->agg < 0.7 && fabs(N->cult - P->cult) < 0.35) {
+                N->ally = p; P->ally = i;
+                say("%s and %s form an alliance.", N->name, P->name);
+            } else if (frand() < 0.5) {
+                N->truce = p; P->truce = i; N->truce_until = P->truce_until = (int)G.tick + 400;
+                if (frand() < 0.3) say("%s and %s sign a peace treaty.", N->name, P->name);
+            }
+        }
+    }
+
+    /* domestication: tame a plant or herbivore from our own land */
+    if (T >= TECH_DOM && N->domest < 8 && frand() < 0.02 && random_cell_of(i, &y, &x)) {
+        int s = (frand() < 0.5 && hsp[y][x] >= 0 && herb[y][x] > 0.2) ? hsp[y][x] : (psp[y][x] >= 0 && life[y][x] > 0.3 ? psp[y][x] : -1);
+        if (s >= 0 && sp[s].alive && sp[s].how == 0 && (sp[s].kind == K_PLANT || sp[s].kind == K_HERB)) {
+            sp[s].how = 1; sp[s].owner = i; N->domest++;
+            if (frand() < 0.5) say("%s domesticates the %s.", N->name, sp[s].common);
+        }
+    }
+
+    /* naval voyaging: settle, trade and spread disease across the water */
+    if (T >= TECH_SEA && frand() < 0.02 * N->grow && random_cell_of(i, &y, &x)) {
+        int R = 4 + (int)(T / 8); if (R > 24) R = 24;
+        int oy = rand() % (2 * R + 1) - R, ox = rand() % (2 * R + 1) - R;
+        int ty = y + oy, tx = wrapx(x + ox), sea = 0;
+        if (ty >= 0 && ty < H && elev[ty][tx] > 0 && biome[ty][tx] != B_ICE && special[ty][tx] != SP_RESERVE && civo[ty][tx] != i) {
+            for (int k = 1; k < 8; k++) if (elev[clampy(y + oy * k / 8)][wrapx(x + ox * k / 8)] <= 0) sea = 1;
+            int q = civo[ty][tx];
+            if (sea && (q < 0 || civ[ty][tx] < 0.05)) {
+                civ[ty][tx] = 0.12f; civo[ty][tx] = (short)i; N->voyages++;
+                for (int s = 0; s < nsp; s++)
+                    if (sp[s].alive && (sp[s].how == 1 || sp[s].how == 2) && sp[s].owner == i && sp[s].hab != HB_WATER && fit(&sp[s], ty, tx) > 0.2) {
+                        place(sp[s].kind, s, ty, tx, 0.3); break;
+                    }
+                if (frand() < 0.1) say("%s sends ships to settle new shores.", N->name);
+            } else if (sea && q >= 0 && nat[q].active && !friendly(i, q)) {
+                N->contact = q; nat[q].contact = i;
+                if (N->plague && frand() < 0.3) infect(q, i);
+                else if (nat[q].plague && frand() < 0.3) infect(i, q);
+            }
+        }
+    }
+
+    /* conservation reserves: nature-loving nations fence off living land */
+    if (T >= TECH_RESERVE && N->green < 0.9 && N->reserves < 12 + N->cells / 10 && frand() < 0.01 && random_cell_of(i, &y, &x)) {
+        if (special[y][x] == SP_NONE && elev[y][x] > 0 && life[y][x] > 0.2) {
+            special[y][x] = SP_RESERVE; civ[y][x] = 0; civo[y][x] = -1; N->reserves++;
+            if (frand() < 0.3) say("%s sets aside a conservation reserve.", N->name);
+        }
+    }
+
+    /* espionage */
+    if (T >= TECH_SPY && frand() < 0.012) {
+        p = enemy_cell(i, &ey, &ex);
+        if (p >= 0 && nat[p].tech > T) {
+            Nation *P = &nat[p];
+            N->tech += (P->tech - T) * 0.06 * N->sci; N->stolen++;
+            if (frand() < 0.15 + 0.15 * P->sci) {
+                N->caught++;
+                if (P->agg > 0.5) P->enemy = i;
+                say("%s catches %s spying!", P->name, N->name);
+            } else if (frand() < 0.1) say("%s steals technology from %s.", N->name, P->name);
+        }
+    }
+
+    /* megacities */
+    if (T >= TECH_MEGA && N->megas < 1 + N->cells / 12 && frand() < 0.01 && random_cell_of(i, &y, &x)) {
+        if (civ[y][x] > 0.7 && special[y][x] == SP_NONE) {
+            special[y][x] = SP_MEGA; N->megas++;
+            if (frand() < 0.4) say("%s raises a megacity.", N->name);
+        }
+    }
+
+    /* mountain terraforming: flatten ranges into farmland, or raise them as border walls */
+    if (T >= TECH_TERRA && frand() < 0.01 && random_cell_of(i, &y, &x)) {
+        if (frand() < 0.5) {
+            int did = 0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    int ny = clampy(y + dy), nx = wrapx(x + dx);
+                    if (elev[ny][nx] > 55) { elev[ny][nx] -= 40; did = 1; }
+                }
+            if (did) { N->flattened++; if (frand() < 0.2) say("%s levels a mountain range.", N->name); }
+        } else if (N->agg > 0.35) {
+            int border = 0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    int q = civo[clampy(y + dy)][wrapx(x + dx)];
+                    if (q >= 0 && q != i && nat[q].active && !friendly(i, q)) border = 1;
+                }
+            if (border) { poke(y, x, 1, 35); N->ranges++; if (frand() < 0.2) say("%s raises a mountain wall on its border.", N->name); }
+        }
+    }
+
+    /* genetic engineering: new crops and livestock */
+    if (T >= TECH_GEN && N->engineered < 6 && frand() < 0.01) {
+        int s = engineer(i, 2, &y, &x);
+        if (s >= 0) {
+            place(sp[s].kind, s, y, x, 0.4);
+            for (int k = 0; k < 6; k++) { int yy, xx; if (random_cell_of(i, &yy, &xx)) place(sp[s].kind, s, yy, xx, 0.4); }
+            N->engineered++;
+            if (frand() < 0.5) say("%s engineers the %s.", N->name, sp[s].common);
+        }
+    }
+
+    /* invasive species against an enemy */
+    if (T >= TECH_PEST && N->agg > 0.4 && N->pests < 5 && frand() < 0.006 * N->agg) {
+        p = enemy_cell(i, &ey, &ex);
+        if (p >= 0) {
+            int s = engineer(i, 3, &y, &x);
+            if (s >= 0) {
+                for (int k = 0; k < 6; k++) {
+                    int yy = clampy(ey + rand() % 5 - 2), xx = wrapx(ex + rand() % 5 - 2);
+                    if (elev[yy][xx] > 0) place(sp[s].kind, s, yy, xx, 0.7);
+                }
+                N->pests++;
+                say("%s releases an invasive %s into %s!", N->name, sp[s].common, nat[p].name);
+            }
+        }
+    }
+
+    /* deliberate extinction: purge foreign pests, or (for industrial nations) wipe out a predator */
+    if (T >= TECH_EXTINCT && frand() < 0.006) {
+        int tgt = -1, ncarn = 0;
+        for (int s = 0; s < nsp; s++) {
+            if (!sp[s].alive) continue;
+            if (sp[s].kind == K_CARN) ncarn++;
+            if (tgt < 0 && sp[s].how == 3 && sp[s].owner != i && sp[s].ncells > 0 && !friendly(i, sp[s].owner)) tgt = s;
+        }
+        if (tgt < 0 && N->green > 1.0 && N->agg > 0.3 && ncarn >= 4)
+            for (int t = 0; t < 30 && tgt < 0; t++) {
+                int s = nsp ? rand() % nsp : 0;
+                if (nsp && sp[s].alive && sp[s].kind == K_CARN && sp[s].how == 0 && sp[s].ncells > 0) tgt = s;
+            }
+        if (tgt >= 0) {
+            say("%s drives the %s to extinction.", N->name, sp[tgt].common);
+            extinguish(tgt); N->exterminated++;
+        }
+    }
+
+    /* weather weapons */
+    if (T >= TECH_WEATHER && N->agg > 0.4 && frand() < 0.01 * N->agg) {
+        p = enemy_cell(i, &ey, &ex);
+        if (p >= 0) {
+            static const char *kind[] = {"a drought", "a hurricane", "a blizzard"};
+            int k = rand() % 3;
+            for (int dy = -3; dy <= 3; dy++)
+                for (int dx = -3; dx <= 3; dx++) {
+                    int yy = ey + dy; if (yy < 0 || yy >= H) continue;
+                    int xx = wrapx(ex + dx);
+                    civ[yy][xx] *= 0.55f;
+                    if (special[yy][xx] != SP_RESERVE) { life[yy][xx] *= 0.5f; herb[yy][xx] *= 0.7f; }
+                }
+            N->storms++;
+            if (frand() < 0.5) nat[p].enemy = i;
+            if (frand() < 0.5) say("%s unleashes %s on %s!", N->name, kind[k], nat[p].name);
+        }
+    }
+
+    /* engineered plague */
+    if (T >= TECH_BIOWAR && N->agg > 0.6 && frand() < 0.002) {
+        p = enemy_cell(i, &ey, &ex);
+        if (p >= 0 && !nat[p].plague && !nat[p].immune) {
+            infect(p, -1); N->released++; nat[p].enemy = i;
+            say("%s unleashes an engineered plague on %s!", N->name, nat[p].name);
+            if (frand() < 0.2) infect(i, -1);                               /* blowback */
+        }
+    }
+
+    /* space programme */
+    if (T >= TECH_SPACE && N->space < 100) {
+        float old = N->space;
+        N->space = (float)fmin(100, N->space + (0.08 + N->pop * 0.01) * N->sci);
+        if (old < 25 && N->space >= 25) say("%s launches its first satellite.", N->name);
+        if (old < 60 && N->space >= 60) say("%s builds an orbital station and can now deflect asteroids.", N->name);
+        if (N->space >= 100) { N->orbital = 1; say("%s founds self-sufficient orbital habitats.", N->name); }
+    }
+
+    /* nuclear interception network */
+    if (T >= TECH_SHIELD && !N->shield && frand() < 0.02) {
+        N->shield = 1;
+        say("%s completes a missile-defence network.", N->name);
+    }
+}
+
 static void update_nations(void) {
     int n0 = nnats;
-    double *pop = calloc((size_t)n0 + 1, sizeof *pop); int *cells = calloc((size_t)n0 + 1, sizeof *cells);
-    if (!pop || !cells) { free(pop); free(cells); return; }
+    double *pop = calloc((size_t)n0 + 1, sizeof *pop), *sev = calloc((size_t)n0 + 1, sizeof *sev);
+    int *cells = calloc((size_t)n0 + 1, sizeof *cells), *megaN = calloc((size_t)n0 + 1, sizeof *megaN);
+    if (!pop || !cells || !sev || !megaN) { free(pop); free(cells); free(sev); free(megaN); return; }
+    for (int i = 0; i < n0; i++)
+        if (nat[i].active && nat[i].plague > 0) sev[i] = 0.025 * (1 - fmin(0.8, nat[i].tech / 150));
+    update_reserves();
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             double c = civ[y][x];
@@ -819,59 +1140,102 @@ static void update_nations(void) {
                 c += 0.06 * (1 - c) * clampd(life[y][x] * 2 + 0.4, 0, 1);
                 if (t > 40 || t < -12) c -= 0.15;
                 if (life[y][x] < 0.05) c -= 0.02;
+                c -= c * sev[o];                                                  /* plague */
+                {
+                    int ps = psp[y][x], hs = hsp[y][x];
+                    if (ps >= 0 && (sp[ps].how == 1 || sp[ps].how == 2) && sp[ps].owner == o) {      /* own crops and herds */
+                        c += 0.015 * (1 - c); if (life[y][x] < 0.25f) life[y][x] = 0.25f;
+                    }
+                    if (hs >= 0 && (sp[hs].how == 1 || sp[hs].how == 2) && sp[hs].owner == o) {
+                        c += 0.015 * (1 - c); if (herb[y][x] < 0.25f) herb[y][x] = 0.25f;
+                    }
+                    if (ps >= 0 && sp[ps].how == 3 && sp[ps].owner != o) c -= 0.03;               /* invasive pests */
+                    if (hs >= 0 && sp[hs].how == 3 && sp[hs].owner != o) c -= 0.03;
+                }
                 if (c > 0.4 && frand() < (0.12 + N->tech * 0.002) * N->grow) {
                     int ny = clampy(y + rand() % 3 - 1), nx = wrapx(x + rand() % 3 - 1);
                     int nb = biome[ny][nx];
-                    if (nb != B_WATER && nb != B_ICE) {
+                    if (nb != B_WATER && nb != B_ICE && special[ny][nx] != SP_RESERVE) {
                         int p = civo[ny][nx];
                         if (civ[ny][nx] < 0.05 || p < 0) { civ[ny][nx] = 0.08f; civo[ny][nx] = (short)o; }
                         else if (p != o && nat[p].active) {
                             Nation *P = &nat[p];
-                            if (frand() < N->agg * 0.5 + 0.02) {               /* war */
+                            int fr = friendly(o, p);
+                            double cd = fabs(N->cult - P->cult);
+                            N->contact = p; P->contact = o;
+                            if (!fr && frand() < N->agg * 0.5 * (0.5 + 1.5 * cd) + 0.02) {               /* war */
                                 double atk = c * (1 + N->tech * 0.02) * (0.7 + frand() * 0.6);
                                 double def = civ[ny][nx] * (1 + P->tech * 0.02) * (0.7 + frand() * 0.6) * 1.1;
+                                if (biome[ny][nx] == B_MOUNT) def *= 1.4;
+                                if (N->plague && frand() < 0.1) infect(p, o);
+                                else if (P->plague && frand() < 0.1) infect(o, p);
                                 if (atk > def) {
                                     civ[ny][nx] *= 0.5f; civo[ny][nx] = (short)o; c -= 0.05;
                                     N->conquests++; P->losses++;
                                     if (frand() < 0.15) say("%s seizes land from %s!", N->name, P->name);
                                 } else c -= 0.1;
                             } else {                                            /* trade: tech diffuses */
-                                if (P->tech > N->tech) N->tech += (P->tech - N->tech) * 0.003;
-                                else P->tech += (N->tech - P->tech) * 0.003;
+                                double rate = fr ? 0.012 : 0.003;
+                                if (P->tech > N->tech) N->tech += (P->tech - N->tech) * rate;
+                                else P->tech += (N->tech - P->tech) * rate;
+                                N->cult += (P->cult - N->cult) * (float)(fr ? 0.04 : 0.01);
+                                P->cult += (N->cult - P->cult) * (float)(fr ? 0.04 : 0.01);
+                                if (N->plague && frand() < 0.12) infect(p, o);
+                                else if (P->plague && frand() < 0.12) infect(o, p);
                             }
                         }
                     }
                 }
             }
-            if (c <= 0.01) { civ[y][x] = 0; civo[y][x] = -1; }
-            else { civ[y][x] = (float)clampd(c, 0, 1); pop[civo[y][x]] += civ[y][x]; cells[civo[y][x]]++; }
+            if (c <= 0.01) { civ[y][x] = 0; civo[y][x] = -1; if (special[y][x] == SP_MEGA) special[y][x] = SP_NONE; }
+            else {
+                civ[y][x] = (float)clampd(c, 0, 1);
+                if (special[y][x] == SP_MEGA) { if (civ[y][x] < 0.9f) civ[y][x] = 0.9f; pop[civo[y][x]] += 2.5; megaN[civo[y][x]]++; }
+                pop[civo[y][x]] += civ[y][x]; cells[civo[y][x]]++;
+            }
         }
     int active = 0; double best = 0, total = 0;
     for (int i = 0; i < n0; i++) {
         Nation *N = &nat[i];
         if (!N->active) continue;
         N->pop = pop[i]; N->cells = cells[i];
+        if (N->plague > 0) {
+            if (--N->plague == 0) { N->immune = 500; N->plagues++; say("The plague in %s has run its course.", N->name); }
+        } else if (N->immune > 0) N->immune--;
+        else if (frand() < 0.0006 * (1 + megaN[i] * 1.5 + N->cells / 25.0)) { N->plague = 150; say("A plague breaks out in %s!", N->name); }
         if (N->pop < 0.05) {
-            N->active = 0;
-            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (civo[y][x] == i) { civ[y][x] = 0; civo[y][x] = -1; }
-            say("The %s has collapsed.", N->name);
-            continue;
+            if (N->orbital) {                                  /* the orbital habitats carry on, and may resettle */
+                if (N->cells == 0 && frand() < 0.03)
+                    for (int t = 0; t < 200; t++) {
+                        int y = rand() % H, x = rand() % W, b = biome[y][x];
+                        if (b == B_WATER || b == B_ICE || life[y][x] < 0.15 || special[y][x] == SP_RESERVE || (civo[y][x] >= 0 && civ[y][x] > 0.05)) continue;
+                        civ[y][x] = 0.2f; civo[y][x] = (short)i;
+                        say("%s descends from orbit to resettle the world.", N->name);
+                        break;
+                    }
+            } else {
+                N->active = 0;
+                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (civo[y][x] == i) { civ[y][x] = 0; civo[y][x] = -1; if (special[y][x] == SP_MEGA) special[y][x] = SP_NONE; }
+                say("The %s has collapsed.", N->name);
+                continue;
+            }
         }
-        N->tech += (0.02 + N->pop * 0.004) * N->sci;
+        N->tech += (0.02 + N->pop * 0.004 + megaN[i] * 0.01) * N->sci;
+        G.co2 += megaN[i] * 0.3;
         if (N->tech > 35) G.co2 += (N->tech - 35) * N->pop * 0.0015 * N->green;      /* emissions */
         active++; total += N->pop;
         if (N->tech > best) best = N->tech;
         if (N->tech >= 100 && !G.won) { G.won = 1; say("%s reaches the stars! YOU WIN! (keep playing if you like)", N->name); }
     }
     G.nnat = active; G.pop = total; G.tech = best;
-    for (int i = 0; i < n0; i++) if (nat[i].active) nation_powers(i);
+    for (int i = 0; i < n0; i++) if (nat[i].active) { nation_powers(i); if (nat[i].active) nation_actions(i); }
     for (int i = 0; i < n0; i++)                        /* big nations can fracture */
         if (nat[i].active && nat[i].cells >= 40 && frand() < 0.003) secede(i);
     if (active > 0 && frand() < 0.004) {
         int id = try_found(0.3, 7);
         if (id >= 0) say("A new people arise: the %s.", nat[id].name);
     }
-    free(pop); free(cells);
+    free(pop); free(cells); free(sev); free(megaN);
     if (active == 0) {
         G.stage = ST_FAUNA; G.evo = 300; G.tech = 0; G.pop = 0;
         say("All civilizations have perished. Life goes on...");
@@ -953,6 +1317,8 @@ static void update_geology(void) {
         say("A volcano erupts at (%d,%d)!", x, y);
     }
     if (frand() < 0.0015) {
+        int g = space_guardian();
+        if (g >= 0 && frand() < 0.7) { say("%s deflects an incoming asteroid!", nat[g].name); return; }
         int y = rand() % H, x = rand() % W;
         poke(y, x, 2, -45);
         kill_area(y, x, 3);
@@ -1041,7 +1407,7 @@ static const char *climate_word(double t) { return t < 0 ? "frigid" : t < 8 ? "c
 static const char *moist_word(double m) { return m < 0.25 ? "arid" : m < 0.5 ? "semi-arid" : m < 0.7 ? "humid" : "wet"; }
 static const char *dens_word(double a) { return a < 0.3 ? "sparse" : a < 0.6 ? "moderate" : "lush"; }
 
-static void describe_species(const Species *s, double amt, char *out, size_t n) {
+static void describe_species(const Species *s, double amt, int spec, char *out, size_t n) {
     static const char *intro[5][3] = {
         {"A single-celled colonist living in films and mats, it drives the planet's chemistry.",
          "Microscopic and endlessly numerous, it recycles nutrients and reshapes the atmosphere.",
@@ -1069,9 +1435,12 @@ static void describe_species(const Species *s, double amt, char *out, size_t n) 
     appendf(out, n, "\n* First appeared: %.0f %s", s->born, s->born_civ ? "years" : "Myr");
     appendf(out, n, "\n* Range: %d cells (%.0f%% of world)", s->ncells, s->ncells * 100.0 / (W * H));
     appendf(out, n, "\n* Local abundance: %s", dens_word(amt));
+    if (s->how && s->owner >= 0 && s->owner < nnats)
+        appendf(out, n, "\n* %s %s", s->how == 1 ? "Domesticated by" : s->how == 2 ? "Engineered by" : "Invasive pest bred by", nat[s->owner].name);
+    if (spec == SP_RESERVE) appendf(out, n, "\n* Sheltered in a conservation reserve");
 }
 
-static void describe_nation(const Nation *N, double amt, char *out, size_t n) {
+static void describe_nation(const Nation *N, double amt, int spec, char *out, size_t n) {
     static const char *ct[] = {
         "Small bands of tool-users follow the herds, make fire and tell stories.",
         "Fields of grain, walled towns and trade roads mark a settled people. Writing and metal tools spread quickly.",
@@ -1085,19 +1454,53 @@ static void describe_nation(const Nation *N, double amt, char *out, size_t n) {
             N->sci > 1.2 ? "scholarly" : N->sci < 0.9 ? "traditional" : "inventive",
             N->green < 0.7 ? "reverent of nature" : N->green > 1.2 ? "heavily industrial" : "pragmatic");
     if (G.sapient >= 0) appendf(out, n, " A people of the %s.", sp[G.sapient].common);
+    int id = (int)(N - nat);
+    double T = N->tech;
     appendf(out, n, "\n* Population: %.0f", N->pop);
-    appendf(out, n, "\n* Tech level: %.0f", N->tech);
-    appendf(out, n, "\n* Regions held: %d", N->cells);
-    appendf(out, n, "\n* Conquests: %d, losses: %d", N->conquests, N->losses);
+    appendf(out, n, "\n* Tech level: %.0f", T);
+    appendf(out, n, "\n* Regions held: %d (won %d, lost %d)", N->cells, N->conquests, N->losses);
+    appendf(out, n, "\n* Culture: %s", culture_word(N->cult));
+    if (N->ally >= 0 && N->ally < nnats) appendf(out, n, "\n* Allied with %s", nat[N->ally].name);
+    if (N->truce >= 0 && N->truce < nnats && G.tick < N->truce_until) appendf(out, n, "\n* Truce with %s", nat[N->truce].name);
+    (void)id;
+    char pw[480] = "";
+#define POWER(cond, label) if (cond) { if (pw[0]) appendf(pw, sizeof pw, ", "); appendf(pw, sizeof pw, "%s", label); }
+    POWER(T >= TECH_DOM, "domestication")
+    POWER(T >= TECH_SEA, "naval voyaging")
+    POWER(T >= TECH_DIPLO, "alliances and treaties")
+    POWER(T >= TECH_RESERVE && N->green < 0.9, "conservation reserves")
+    POWER(T >= TECH_SPY, "espionage")
+    POWER(T >= TECH_MEGA, "megacities")
+    POWER(T >= TECH_TERRA, "mountain terraforming")
+    POWER(T >= TECH_CLIMATE, "climate control")
+    POWER(T >= TECH_GEN, "genetic engineering")
+    POWER(T >= TECH_LAND, "land reclamation")
+    POWER(T >= TECH_BIOWAR && N->agg > 0.6, "engineered plagues")
+    POWER(T >= TECH_PEST && N->agg > 0.4, "invasive species")
+    POWER(T >= TECH_WEATHER && N->agg > 0.4, "weather weapons")
+    POWER(T >= TECH_SPACE, "space programme")
+    POWER(T >= TECH_FLOOD && N->agg > 0.5, "coastal flooding")
+    POWER(T >= TECH_EXTINCT, "deliberate extinction")
+    POWER(T >= TECH_SHIELD, "missile defence")
+    POWER(T >= TECH_NUKES && N->agg > 0.3, "nuclear arms")
+#undef POWER
+    appendf(out, n, "\n* Powers: %s", pw[0] ? pw : "none yet");
+    char rc[480] = "";
+#define REC(v, label) if (v) { if (rc[0]) appendf(rc, sizeof rc, ", "); appendf(rc, sizeof rc, "%d %s", v, label); }
+    REC(N->nukes, "nukes launched") REC(N->intercepted, "nukes intercepted") REC(N->reclaimed, "cells raised from sea")
+    REC(N->flooded, "enemy cells sunk") REC(N->voyages, "overseas settlements") REC(N->domest, "species domesticated")
+    REC(N->engineered, "species engineered") REC(N->pests, "pests released") REC(N->exterminated, "species exterminated")
+    REC(N->reserves, "reserves") REC(N->megas, "megacities") REC(N->stolen, "tech thefts")
+    REC(N->caught, "spies caught") REC(N->flattened, "ranges levelled") REC(N->ranges, "ranges raised")
+    REC(N->storms, "storms unleashed") REC(N->plagues, "plagues survived") REC(N->released, "plagues unleashed")
+#undef REC
+    if (rc[0]) appendf(out, n, "\n* Record: %s", rc);
     appendf(out, n, "\n* Local density: %s", dens_word(amt));
-    if (N->tech < TECH_CLIMATE) appendf(out, n, "\n* Powers: none yet");
-    if (N->tech >= TECH_CLIMATE) appendf(out, n, "\n* Power: climate control");
-    if (N->tech >= TECH_LAND) appendf(out, n, "\n* Power: land reclamation");
-    if (N->tech >= TECH_FLOOD && N->agg > 0.5) appendf(out, n, "\n* Power: coastal flooding");
-    if (N->tech >= TECH_NUKES && N->agg > 0.3) appendf(out, n, "\n* Power: nuclear arms");
-    if (N->nukes) appendf(out, n, "\n* Nukes launched: %d", N->nukes);
-    if (N->reclaimed) appendf(out, n, "\n* Cells raised from sea: %d", N->reclaimed);
-    if (N->flooded) appendf(out, n, "\n* Enemy cells sunk: %d", N->flooded);
+    if (spec == SP_MEGA) appendf(out, n, "\n* A megacity stands here");
+    if (N->plague > 0) appendf(out, n, "\n* Gripped by plague");
+    else if (N->immune > 0) appendf(out, n, "\n* Recovering from plague (immune)");
+    if (N->space > 0) appendf(out, n, "\n* Space programme: %.0f%%%s", N->space, N->orbital ? " (orbital habitats)" : "");
+    if (N->shield) appendf(out, n, "\n* Missile-defence network active");
 }
 
 /* ================= rendering ================= */
@@ -1147,13 +1550,13 @@ static void cell_glyph(int view, int y, int x, chtype *ch) {
         *ch = g | COLOR_PAIR(C_CIV0 + s % 6) | A_BOLD; return;
     }
     case V_CIV: {
-        if (city) { double c = civ[y][x]; *ch = (c < 0.3 ? 'o' : c < 0.7 ? 'O' : '#') | COLOR_PAIR(C_CIV0 + own % 6) | A_BOLD; return; }
+        if (city) { double c = civ[y][x]; *ch = (special[y][x] == SP_MEGA ? '@' : c < 0.3 ? 'o' : c < 0.7 ? 'O' : '#') | COLOR_PAIR(C_CIV0 + own % 6) | A_BOLD; return; }
         *ch = (elev[y][x] <= 0 ? '~' : '.') | COLOR_PAIR(elev[y][x] <= 0 ? C_WATER : C_DEAD) | (elev[y][x] <= 0 ? 0 : A_BOLD);
         return;
     }
     default: break;
     }
-    if (city) { *ch = (civ[y][x] > 0.5 ? '#' : 'o') | COLOR_PAIR(C_CIV0 + own % 6) | A_BOLD; return; }
+    if (city) { *ch = (special[y][x] == SP_MEGA ? '@' : civ[y][x] > 0.5 ? '#' : 'o') | COLOR_PAIR(C_CIV0 + own % 6) | A_BOLD; return; }
     switch (b) {
     case B_WATER: *ch = '~' | COLOR_PAIR(l > 0.1 ? C_TUNDRA : C_WATER) | (elev[y][x] < -50 ? 0 : A_BOLD); break;
     case B_ICE: *ch = '*' | COLOR_PAIR(C_ICE) | A_BOLD; break;
@@ -1169,6 +1572,7 @@ static void cell_glyph(int view, int y, int x, chtype *ch) {
             *ch = pg | COLOR_PAIR(z < 0.5 ? C_GRASS : z < 0.7 ? C_JUNGLE : C_FOREST) | (z >= 0.7 || l > 0.5 ? A_BOLD : 0);
         }
         else *ch = g[b] | COLOR_PAIR(col[b]) | (l > 0.5 ? A_BOLD : 0);
+        if (special[y][x] == SP_RESERVE) *ch |= A_REVERSE;      /* conservation reserves are drawn inverted */
     }
     }
 }
@@ -1194,25 +1598,30 @@ static void draw_infobox(int view, int cy, int cx) {
     if (!nly) return;
     if (info_sel >= nly) info_sel = 0;
     Layer L = ly[info_sel];
-    char title[80], para[1100];
-    if (L.type == 0) { snprintf(title, sizeof title, "%s", nat[L.idx].name); describe_nation(&nat[L.idx], L.amt, para, sizeof para); }
-    else { snprintf(title, sizeof title, "%s", sp[L.idx].common); describe_species(&sp[L.idx], L.amt, para, sizeof para); }
+    char title[80], para[2600];
+    if (L.type == 0) { snprintf(title, sizeof title, "%s", nat[L.idx].name); describe_nation(&nat[L.idx], L.amt, special[cy][cx], para, sizeof para); }
+    else { snprintf(title, sizeof title, "%s", sp[L.idx].common); describe_species(&sp[L.idx], L.amt, special[cy][cx], para, sizeof para); }
 
     int bw = 48;
     if (bw > W - 2) bw = W - 2;
     if (bw < 16) return;
     int inner = bw - 4;
-    char lines[40][80]; int nl = 0;
+    char lines[120][80]; int nl = 0, trunc = 0;
+    int maxl = H - 4 - (nly > 1 ? 1 : 0);
+    if (maxl > 118) maxl = 118;
+    if (maxl < 3) return;
     char *seg, *sp_save;
-    for (seg = strtok_r(para, "\n", &sp_save); seg && nl < 30; seg = strtok_r(NULL, "\n", &sp_save)) {
+    for (seg = strtok_r(para, "\n", &sp_save); seg; seg = strtok_r(NULL, "\n", &sp_save)) {
+        if (nl >= maxl) { trunc = 1; break; }
         int bullet = seg[0] == '*' && seg[1] == ' ';
         if (bullet) seg += 2;
         const char *first = bullet ? "- " : "", *cont = bullet ? "  " : "";
         char cur[80]; snprintf(cur, sizeof cur, "%s", first);
         int fresh = 1;
         char *save, *w = strtok_r(seg, " ", &save);
-        while (w && nl < 30) {
+        while (w) {
             if (!fresh && (int)(strlen(cur) + 1 + strlen(w)) > inner) {
+                if (nl >= maxl) { trunc = 1; break; }
                 snprintf(lines[nl++], 80, "%s", cur);
                 snprintf(cur, sizeof cur, "%s", cont); fresh = 1;
             }
@@ -1221,8 +1630,10 @@ static void draw_infobox(int view, int cy, int cx) {
             fresh = 0;
             w = strtok_r(NULL, " ", &save);
         }
-        if (!fresh && nl < 30) snprintf(lines[nl++], 80, "%s", cur);
+        if (trunc) break;
+        if (!fresh) { if (nl < maxl) snprintf(lines[nl++], 80, "%s", cur); else { trunc = 1; break; } }
     }
+    if (trunc && nl > 0) snprintf(lines[nl - 1], 80, "...");
     if (nly > 1) { snprintf(lines[nl++], 80, "[i] layer %d/%d", info_sel + 1, nly); }
     int bh = nl + 4;
     if (bh > H) return;
@@ -1441,7 +1852,7 @@ static void show_nations(void) {
 }
 
 /* ================= save / load ================= */
-#define SAVE_MAGIC "TERMEARTHSAV2"
+#define SAVE_MAGIC "TERMEARTHSAV3"
 typedef struct { char magic[16]; unsigned szG, szSp, szNat, maxsp, w, h; } SaveHdr;
 static char save_path[256] = "";
 
@@ -1458,7 +1869,7 @@ static const char *save_game(const char *path) {
              fwrite(&nsp, sizeof nsp, 1, f) == 1 && fwrite(sp, sizeof sp, 1, f) == 1 &&
              fwrite(&nnats, sizeof nnats, 1, f) == 1 && (nnats == 0 || fwrite(nat, sizeof *nat, (size_t)nnats, f) == (size_t)nnats);
 #define PUT(arr) for (int y = 0; ok && y < H; y++) ok = fwrite(arr[y], sizeof arr[y][0], W, f) == (size_t)W;
-    PUT(elev) PUT(life) PUT(herb) PUT(carn) PUT(civ) PUT(psp) PUT(hsp) PUT(csp) PUT(civo)
+    PUT(elev) PUT(life) PUT(herb) PUT(carn) PUT(civ) PUT(psp) PUT(hsp) PUT(csp) PUT(civo) PUT(special)
 #undef PUT
     if (fclose(f) != 0) ok = 0;
     if (!ok) { remove(tmp); return "write failed (disk full?)"; }
@@ -1488,7 +1899,7 @@ static const char *load_game(const char *path) {
         int nn = -1;
         if ((size_t)len >= off + sizeof nn) memcpy(&nn, buf + off, sizeof nn);
         size_t need = off + sizeof nn + (nn >= 0 ? (size_t)nn * sizeof(Nation) : 0) +
-                      cells * (5 * sizeof(float) + 4 * sizeof(short));
+                      cells * (5 * sizeof(float) + 4 * sizeof(short) + 1);
         if (nn < 0 || nn > NAT_LIMIT || (size_t)len != need) err = "save file is truncated or corrupt";
     }
     if (err) { free(buf); return err; }
@@ -1509,7 +1920,7 @@ static const char *load_game(const char *path) {
     nsp = new_nsp < 0 ? 0 : new_nsp > MAXSP ? MAXSP : new_nsp;
     W = w; H = hh;
 #define GET(arr) for (int y = 0; y < H; y++) { memcpy(arr[y], p, sizeof arr[y][0] * W); p += sizeof arr[y][0] * W; }
-    GET(elev) GET(life) GET(herb) GET(carn) GET(civ) GET(psp) GET(hsp) GET(csp) GET(civo)
+    GET(elev) GET(life) GET(herb) GET(carn) GET(civ) GET(psp) GET(hsp) GET(csp) GET(civo) GET(special)
 #undef GET
     free(buf);
     /* sanitise indices so a damaged file cannot cause out-of-range access */
@@ -1519,7 +1930,16 @@ static const char *load_game(const char *path) {
             if (hsp[y][x] >= nsp) hsp[y][x] = -1;
             if (csp[y][x] >= nsp) csp[y][x] = -1;
             if (civo[y][x] >= nnats) civo[y][x] = -1;
+            if (special[y][x] > SP_RESERVE) special[y][x] = SP_NONE;
         }
+    for (int i = 0; i < nsp; i++) if (sp[i].owner < 0 || sp[i].owner >= nnats) { sp[i].owner = -1; sp[i].how = 0; }
+    for (int i = 0; i < nnats; i++) {
+        Nation *N = &nat[i];
+        if (N->ally < -1 || N->ally >= nnats) N->ally = -1;
+        if (N->truce < -1 || N->truce >= nnats) N->truce = -1;
+        if (N->contact < -1 || N->contact >= nnats) N->contact = -1;
+        if (N->enemy < -1 || N->enemy >= nnats) N->enemy = -1;
+    }
     if (G.stage < 0 || G.stage > ST_CIV) G.stage = ST_BARREN;
     if (G.sapient >= nsp) G.sapient = -1;
     update_climate();
@@ -1571,6 +1991,11 @@ static void resize_world(int nw, int nh) {
         memcpy(tms, sa[a], sizeof tms);
         for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) sa[a][y][x] = tms[y * H / nh][x * W / nw];
     }
+    {
+        static unsigned char tmu[MAXH][MAXW];
+        memcpy(tmu, special, sizeof tmu);
+        for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) special[y][x] = tmu[y * H / nh][x * W / nw];
+    }
     memcpy(tmc, civo, sizeof tmc);
     for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) civo[y][x] = tmc[y * H / nh][x * W / nw];
     W = nw; H = nh;
@@ -1604,6 +2029,14 @@ static void headless(int n, unsigned seed, const char *savefile) {
         if (nat[i].used) printf("  %-24s %s tech %.1f pop %.1f cells %d agg %.2f sci %.2f won %d lost %d nukes %d raised %d sunk %d\n", nat[i].name,
                                 nat[i].active ? "active" : "fallen", nat[i].tech, nat[i].pop, nat[i].cells, nat[i].agg,
                                 nat[i].sci, nat[i].conquests, nat[i].losses, nat[i].nukes, nat[i].reclaimed, nat[i].flooded);
+    for (int i = 0; i < nnats; i++)
+        if (nat[i].used && nat[i].tech >= 40) {
+            const Nation *N = &nat[i];
+            printf("    %-22s ally %d culture %s space %.0f%s shield %d icpt %d vox %d dom %d eng %d pest %d xtn %d res %d mega %d spy %d/%d flat %d rng %d storm %d plg %d/%d\n",
+                   N->name, N->ally, culture_word(N->cult), N->space, N->orbital ? "*" : "", N->shield, N->intercepted, N->voyages,
+                   N->domest, N->engineered, N->pests, N->exterminated, N->reserves, N->megas, N->stolen, N->caught,
+                   N->flattened, N->ranges, N->storms, N->plagues, N->released);
+        }
     int shown = 0;
     for (int i = 0; i < nsp && shown < 8; i++)
         if (sp[i].used && sp[i].alive && sp[i].ncells > 5) { printf("  %-26s %-24s %-9s %d cells\n", sp[i].common, sp[i].latin, kind_name[sp[i].kind], sp[i].ncells); shown++; }
