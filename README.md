@@ -52,7 +52,7 @@ A headless mode runs the simulation without the UI and prints a summary, which i
 | `i` | Cycle which layer the info box shows |
 | `s` | Species log |
 | `n` | Nations list |
-| `m` | Message log (the yellow status messages, newest first) |
+| `m` | Message log (the yellow status messages, newest first). Inside it, `1`-`6` toggle the Life, Nations, War, Powers, Planet and System categories and `0` shows them all |
 | `w` | Save the game (prompts for a file name) |
 | `o` | Open a saved game |
 | `q` | Quit (asks "Are you sure? (y/n)" and pauses) |

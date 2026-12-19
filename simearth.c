@@ -15,7 +15,7 @@
 #include <math.h>
 #include <time.h>
 
-#define VERSION "0.0.5"
+#define VERSION "0.0.6"
 #define MAXW 400
 #define MAXH 120
 #define PW 22   /* tools panel width */
@@ -103,17 +103,21 @@ static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > 
 
 /* history of the yellow status messages, for the message log screen (not saved) */
 #define LOGMAX 600
-static struct { double age; int civ; char text[160]; } mlog[LOGMAX];
+enum { CAT_LIFE, CAT_NATIONS, CAT_WAR, CAT_POWERS, CAT_PLANET, CAT_SYSTEM, CAT_COUNT };
+static const char *const cat_name[CAT_COUNT] = {"Life", "Nations", "War", "Powers", "Planet", "System"};
+static unsigned mlog_mask = (1u << CAT_SYSTEM) - 1;          /* message categories shown in the log; System is off by default */
+static struct { double age; int civ, cat; char text[160]; } mlog[LOGMAX];
 static int mlog_n = 0, mlog_next = 0;
 
-static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void say(const char *fmt, ...) {
+static void sayc(int cat, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#define say(...) sayc(CAT_SYSTEM, __VA_ARGS__)
+static void sayc(int cat, const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     vsnprintf(G.msg, sizeof G.msg, fmt, ap);
     va_end(ap);
     int last = (mlog_next + LOGMAX - 1) % LOGMAX;
     if (mlog_n && !strcmp(mlog[last].text, G.msg)) return;          /* don't repeat the same line back to back */
-    mlog[mlog_next].age = G.age; mlog[mlog_next].civ = G.stage == ST_CIV;
+    mlog[mlog_next].age = G.age; mlog[mlog_next].civ = G.stage == ST_CIV; mlog[mlog_next].cat = cat;
     snprintf(mlog[mlog_next].text, sizeof mlog[mlog_next].text, "%s", G.msg);
     mlog_next = (mlog_next + 1) % LOGMAX;
     if (mlog_n < LOGMAX) mlog_n++;
@@ -430,7 +434,7 @@ static void speciate(void) {
         int idx = commit_species(&c, &par);
         if (idx < 0) continue;
         place(c.kind, idx, ty, tx, 0.1);
-        if (what && frand() < 0.5) say("%s %s from %s.", sp[idx].common, what, par.common);
+        if (what && frand() < 0.5) sayc(CAT_LIFE, "%s %s from %s.", sp[idx].common, what, par.common);
     }
 }
 
@@ -448,7 +452,7 @@ static void count_species(void) {
         if (!sp[i].used) continue;
         if (sp[i].alive && sp[i].ncells == 0) {
             sp[i].alive = 0; sp[i].died = G.age; sp[i].died_civ = G.stage == ST_CIV; sp[i].died_tick = G.tick;
-            say("%s (%s) has gone extinct.", sp[i].common, sp[i].latin);
+            sayc(CAT_LIFE, "%s (%s) has gone extinct.", sp[i].common, sp[i].latin);
             if (i == G.sapient) G.sapient = -1;
         }
         if (sp[i].alive) G.nalive++; else G.nextinct++;
@@ -728,7 +732,7 @@ static void secede(int o) {
             int x = wrapx(sx + dx);
             if (civo[y][x] == o) civo[y][x] = (short)id;
         }
-    say("%s breaks away from %s!", nat[id].name, nat[o].name);
+    sayc(CAT_NATIONS, "%s breaks away from %s!", nat[id].name, nat[o].name);
 }
 
 static int era_of(double tech) { return tech < 10 ? 0 : tech < 30 ? 1 : tech < 60 ? 2 : 3; }
@@ -794,7 +798,7 @@ static void nuke(int o, int p, int ty, int tx) {
     else if (P->ally >= 0 && nat[P->ally].active && nat[P->ally].shield) ic = 0.4;
     if (frand() < ic) {
         P->intercepted++;
-        say("%s's missile defences shoot down a nuclear strike from %s!", P->name, N->name);
+        sayc(CAT_WAR, "%s's missile defences shoot down a nuclear strike from %s!", P->name, N->name);
         return;
     }
     for (int dy = -2; dy <= 2; dy++)
@@ -807,7 +811,7 @@ static void nuke(int o, int p, int ty, int tx) {
         }
     P->tech = fmax(1.0, P->tech - 3);
     G.winter = fmin(25.0, G.winter + 3.0);
-    say("%s launches nuclear weapons at %s!", N->name, P->name);
+    sayc(CAT_WAR, "%s launches nuclear weapons at %s!", N->name, P->name);
 }
 
 static void nation_powers(int i) {
@@ -818,10 +822,10 @@ static void nation_powers(int i) {
         double amt = clampd(N->pop * 4.0, 10, 120);
         if (G.avg_temp > 24 || G.co2 > 3000) {
             G.co2 = fmax(150, G.co2 - amt);
-            if (frand() < 0.05) say("%s runs a carbon-capture programme.", N->name);
+            if (frand() < 0.05) sayc(CAT_PLANET, "%s runs a carbon-capture programme.", N->name);
         } else if (G.avg_temp < 8) {
             G.co2 = fmin(12000, G.co2 + amt);
-            if (frand() < 0.05) say("%s releases greenhouse gases to warm the world.", N->name);
+            if (frand() < 0.05) sayc(CAT_PLANET, "%s releases greenhouse gases to warm the world.", N->name);
         }
     }
     /* land reclamation: raise shallow sea next to our territory */
@@ -831,7 +835,7 @@ static void nation_powers(int i) {
                 int ny = clampy(y + dy), nx = wrapx(x + dx);
                 if (elev[ny][nx] <= 0 && elev[ny][nx] > -45) {
                     elev[ny][nx] = 8; N->reclaimed++;
-                    if (frand() < 0.1) say("%s reclaims land from the sea.", N->name);
+                    if (frand() < 0.1) sayc(CAT_POWERS, "%s reclaims land from the sea.", N->name);
                     dy = 2; break;
                 }
             }
@@ -849,7 +853,7 @@ static void nation_powers(int i) {
                     }
                 }
             N->flooded++;
-            if (frand() < 0.25) say("%s floods land belonging to %s!", N->name, nat[p].name);
+            if (frand() < 0.25) sayc(CAT_WAR, "%s floods land belonging to %s!", N->name, nat[p].name);
         }
     }
     /* nuclear war: unprovoked from hawks, retaliation from anyone not entirely peaceful */
@@ -878,7 +882,7 @@ static void infect(int p, int from) {
     Nation *P = &nat[p];
     if (P->plague || P->immune) return;
     P->plague = 150;
-    if (from >= 0) say("A plague spreads from %s to %s!", nat[from].name, P->name);
+    if (from >= 0) sayc(CAT_PLANET, "A plague spreads from %s to %s!", nat[from].name, P->name);
 }
 
 static void update_reserves(void) {
@@ -946,14 +950,14 @@ static void nation_actions(int i) {
         Nation *A = &nat[N->ally];
         int a = N->ally;
         if (fabs(N->cult - A->cult) > 0.55 || (N->agg > 0.7 && frand() < 0.002)) {
-            say("%s breaks its alliance with %s!", N->name, A->name);
+            sayc(CAT_NATIONS, "%s breaks its alliance with %s!", N->name, A->name);
             if (N->agg > 0.5) A->enemy = i;
             A->ally = -1; N->ally = -1;
         } else if (N->contact == a && N->cells >= A->cells && fabs(N->cult - A->cult) < 0.08 && frand() < 0.004) {
             for (int yy = 0; yy < H; yy++) for (int xx = 0; xx < W; xx++) if (civo[yy][xx] == a) civo[yy][xx] = (short)i;
             N->tech = fmax(N->tech, A->tech);
             A->active = 0; A->ally = -1; N->ally = -1;
-            say("%s and %s unite as a single nation.", N->name, A->name);
+            sayc(CAT_NATIONS, "%s and %s unite as a single nation.", N->name, A->name);
         }
     } else if (T >= TECH_DIPLO && frand() < 0.01) {
         p = enemy_cell(i, &ey, &ex);
@@ -961,10 +965,10 @@ static void nation_actions(int i) {
             Nation *P = &nat[p];
             if (P->ally < 0 && N->agg < 0.7 && P->agg < 0.7 && fabs(N->cult - P->cult) < 0.35) {
                 N->ally = p; P->ally = i;
-                say("%s and %s form an alliance.", N->name, P->name);
+                sayc(CAT_NATIONS, "%s and %s form an alliance.", N->name, P->name);
             } else if (frand() < 0.5) {
                 N->truce = p; P->truce = i; N->truce_until = P->truce_until = (int)G.tick + 400;
-                if (frand() < 0.3) say("%s and %s sign a peace treaty.", N->name, P->name);
+                if (frand() < 0.3) sayc(CAT_NATIONS, "%s and %s sign a peace treaty.", N->name, P->name);
             }
         }
     }
@@ -974,7 +978,7 @@ static void nation_actions(int i) {
         int s = (frand() < 0.5 && hsp[y][x] >= 0 && herb[y][x] > 0.2) ? hsp[y][x] : (psp[y][x] >= 0 && life[y][x] > 0.3 ? psp[y][x] : -1);
         if (s >= 0 && sp[s].alive && sp[s].how == 0 && (sp[s].kind == K_PLANT || sp[s].kind == K_HERB)) {
             sp[s].how = 1; sp[s].owner = i; N->domest++;
-            if (frand() < 0.5) say("%s domesticates the %s.", N->name, sp[s].common);
+            if (frand() < 0.5) sayc(CAT_POWERS, "%s domesticates the %s.", N->name, sp[s].common);
         }
     }
 
@@ -992,7 +996,7 @@ static void nation_actions(int i) {
                     if (sp[s].alive && (sp[s].how == 1 || sp[s].how == 2) && sp[s].owner == i && sp[s].hab != HB_WATER && fit(&sp[s], ty, tx) > 0.2) {
                         place(sp[s].kind, s, ty, tx, 0.3); break;
                     }
-                if (frand() < 0.1) say("%s sends ships to settle new shores.", N->name);
+                if (frand() < 0.1) sayc(CAT_POWERS, "%s sends ships to settle new shores.", N->name);
             } else if (sea && q >= 0 && nat[q].active && !friendly(i, q)) {
                 N->contact = q; nat[q].contact = i;
                 if (N->plague && frand() < 0.3) infect(q, i);
@@ -1005,7 +1009,7 @@ static void nation_actions(int i) {
     if (T >= TECH_RESERVE && N->green < 0.9 && N->reserves < 12 + N->cells / 10 && frand() < 0.01 && random_cell_of(i, &y, &x)) {
         if (special[y][x] == SP_NONE && elev[y][x] > 0 && life[y][x] > 0.2) {
             special[y][x] = SP_RESERVE; civ[y][x] = 0; civo[y][x] = -1; N->reserves++;
-            if (frand() < 0.3) say("%s sets aside a conservation reserve.", N->name);
+            if (frand() < 0.3) sayc(CAT_POWERS, "%s sets aside a conservation reserve.", N->name);
         }
     }
 
@@ -1018,8 +1022,8 @@ static void nation_actions(int i) {
             if (frand() < 0.15 + 0.15 * P->sci) {
                 N->caught++;
                 if (P->agg > 0.5) P->enemy = i;
-                say("%s catches %s spying!", P->name, N->name);
-            } else if (frand() < 0.1) say("%s steals technology from %s.", N->name, P->name);
+                sayc(CAT_WAR, "%s catches %s spying!", P->name, N->name);
+            } else if (frand() < 0.1) sayc(CAT_WAR, "%s steals technology from %s.", N->name, P->name);
         }
     }
 
@@ -1027,7 +1031,7 @@ static void nation_actions(int i) {
     if (T >= TECH_MEGA && N->megas < 1 + N->cells / 12 && frand() < 0.01 && random_cell_of(i, &y, &x)) {
         if (civ[y][x] > 0.7 && special[y][x] == SP_NONE) {
             special[y][x] = SP_MEGA; N->megas++;
-            if (frand() < 0.4) say("%s raises a megacity.", N->name);
+            if (frand() < 0.4) sayc(CAT_POWERS, "%s raises a megacity.", N->name);
         }
     }
 
@@ -1040,7 +1044,7 @@ static void nation_actions(int i) {
                     int ny = clampy(y + dy), nx = wrapx(x + dx);
                     if (elev[ny][nx] > 55) { elev[ny][nx] -= 40; did = 1; }
                 }
-            if (did) { N->flattened++; if (frand() < 0.2) say("%s levels a mountain range.", N->name); }
+            if (did) { N->flattened++; if (frand() < 0.2) sayc(CAT_POWERS, "%s levels a mountain range.", N->name); }
         } else if (N->agg > 0.35) {
             int border = 0;
             for (int dy = -1; dy <= 1; dy++)
@@ -1048,7 +1052,7 @@ static void nation_actions(int i) {
                     int q = civo[clampy(y + dy)][wrapx(x + dx)];
                     if (q >= 0 && q != i && nat[q].active && !friendly(i, q)) border = 1;
                 }
-            if (border) { poke(y, x, 1, 35); N->ranges++; if (frand() < 0.2) say("%s raises a mountain wall on its border.", N->name); }
+            if (border) { poke(y, x, 1, 35); N->ranges++; if (frand() < 0.2) sayc(CAT_POWERS, "%s raises a mountain wall on its border.", N->name); }
         }
     }
 
@@ -1059,7 +1063,7 @@ static void nation_actions(int i) {
             place(sp[s].kind, s, y, x, 0.4);
             for (int k = 0; k < 6; k++) { int yy, xx; if (random_cell_of(i, &yy, &xx)) place(sp[s].kind, s, yy, xx, 0.4); }
             N->engineered++;
-            if (frand() < 0.5) say("%s engineers the %s.", N->name, sp[s].common);
+            if (frand() < 0.5) sayc(CAT_POWERS, "%s engineers the %s.", N->name, sp[s].common);
         }
     }
 
@@ -1074,7 +1078,7 @@ static void nation_actions(int i) {
                     if (elev[yy][xx] > 0) place(sp[s].kind, s, yy, xx, 0.7);
                 }
                 N->pests++;
-                say("%s releases an invasive %s into %s!", N->name, sp[s].common, nat[p].name);
+                sayc(CAT_WAR, "%s releases an invasive %s into %s!", N->name, sp[s].common, nat[p].name);
             }
         }
     }
@@ -1093,7 +1097,7 @@ static void nation_actions(int i) {
                 if (nsp && sp[s].alive && sp[s].kind == K_CARN && sp[s].how == 0 && sp[s].ncells > 0) tgt = s;
             }
         if (tgt >= 0) {
-            say("%s drives the %s to extinction.", N->name, sp[tgt].common);
+            sayc(CAT_POWERS, "%s drives the %s to extinction.", N->name, sp[tgt].common);
             extinguish(tgt); N->exterminated++;
         }
     }
@@ -1113,7 +1117,7 @@ static void nation_actions(int i) {
                 }
             N->storms++;
             if (frand() < 0.5) nat[p].enemy = i;
-            if (frand() < 0.5) say("%s unleashes %s on %s!", N->name, kind[k], nat[p].name);
+            if (frand() < 0.5) sayc(CAT_WAR, "%s unleashes %s on %s!", N->name, kind[k], nat[p].name);
         }
     }
 
@@ -1122,7 +1126,7 @@ static void nation_actions(int i) {
         p = enemy_cell(i, &ey, &ex);
         if (p >= 0 && !nat[p].plague && !nat[p].immune) {
             infect(p, -1); N->released++; nat[p].enemy = i;
-            say("%s unleashes an engineered plague on %s!", N->name, nat[p].name);
+            sayc(CAT_PLANET, "%s unleashes an engineered plague on %s!", N->name, nat[p].name);
             if (frand() < 0.2) infect(i, -1);                               /* blowback */
         }
     }
@@ -1131,19 +1135,19 @@ static void nation_actions(int i) {
     if (T >= TECH_SPACE && N->space < 100) {
         float old = N->space;
         N->space = (float)fmin(100, N->space + (0.08 + N->pop * 0.01) * N->sci);
-        if (old < 25 && N->space >= 25) say("%s launches its first satellite.", N->name);
-        if (old < 60 && N->space >= 60) say("%s builds an orbital station and can now deflect asteroids.", N->name);
+        if (old < 25 && N->space >= 25) sayc(CAT_POWERS, "%s launches its first satellite.", N->name);
+        if (old < 60 && N->space >= 60) sayc(CAT_POWERS, "%s builds an orbital station and can now deflect asteroids.", N->name);
         if (N->space >= 100) {
             N->orbital = 1;
-            if (!G.won) { G.won = 1; G.victor = i; G.celebrate = 1; say("%s founds orbital habitats and reaches the stars! YOU WIN!", N->name); }
-            else say("%s founds self-sufficient orbital habitats.", N->name);
+            if (!G.won) { G.won = 1; G.victor = i; G.celebrate = 1; sayc(CAT_POWERS, "%s founds orbital habitats and reaches the stars! YOU WIN!", N->name); }
+            else sayc(CAT_POWERS, "%s founds self-sufficient orbital habitats.", N->name);
         }
     }
 
     /* nuclear interception network */
     if (T >= TECH_SHIELD && !N->shield && frand() < 0.02) {
         N->shield = 1;
-        say("%s completes a missile-defence network.", N->name);
+        sayc(CAT_POWERS, "%s completes a missile-defence network.", N->name);
     }
 }
 
@@ -1201,7 +1205,7 @@ static void update_nations(void) {
                                 if (atk > def) {
                                     civ[ny][nx] *= 0.5f; civo[ny][nx] = (short)o; c -= 0.05;
                                     N->conquests++; P->losses++;
-                                    if (frand() < 0.15) say("%s seizes land from %s!", N->name, P->name);
+                                    if (frand() < 0.15) sayc(CAT_NATIONS, "%s seizes land from %s!", N->name, P->name);
                                 } else c -= 0.1;
                             } else {                                            /* trade: tech diffuses */
                                 double rate = fr ? 0.012 : 0.003;
@@ -1229,9 +1233,9 @@ static void update_nations(void) {
         if (!N->active) continue;
         N->pop = pop[i]; N->cells = cells[i];
         if (N->plague > 0) {
-            if (--N->plague == 0) { N->immune = 500; N->plagues++; say("The plague in %s has run its course.", N->name); }
+            if (--N->plague == 0) { N->immune = 500; N->plagues++; sayc(CAT_PLANET, "The plague in %s has run its course.", N->name); }
         } else if (N->immune > 0) N->immune--;
-        else if (frand() < 0.0006 * (1 + megaN[i] * 1.5 + N->cells / 25.0)) { N->plague = 150; say("A plague breaks out in %s!", N->name); }
+        else if (frand() < 0.0006 * (1 + megaN[i] * 1.5 + N->cells / 25.0)) { N->plague = 150; sayc(CAT_PLANET, "A plague breaks out in %s!", N->name); }
         if (N->pop < 0.05) {
             if (N->orbital) {                                  /* the orbital habitats carry on, and may resettle */
                 if (N->cells == 0 && frand() < 0.03)
@@ -1239,13 +1243,13 @@ static void update_nations(void) {
                         int y = rand() % H, x = rand() % W, b = biome[y][x];
                         if (b == B_WATER || b == B_ICE || life[y][x] < 0.15 || special[y][x] == SP_RESERVE || (civo[y][x] >= 0 && civ[y][x] > 0.05)) continue;
                         civ[y][x] = 0.2f; civo[y][x] = (short)i;
-                        say("%s descends from orbit to resettle the world.", N->name);
+                        sayc(CAT_POWERS, "%s descends from orbit to resettle the world.", N->name);
                         break;
                     }
             } else {
                 N->active = 0;
                 for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (civo[y][x] == i) { civ[y][x] = 0; civo[y][x] = -1; if (special[y][x] == SP_MEGA) special[y][x] = SP_NONE; }
-                say("The %s has collapsed.", N->name);
+                sayc(CAT_NATIONS, "The %s has collapsed.", N->name);
                 continue;
             }
         }
@@ -1262,12 +1266,12 @@ static void update_nations(void) {
         if (nat[i].active && nat[i].cells >= 40 && frand() < 0.003) secede(i);
     if (active > 0 && frand() < 0.004) {
         int id = try_found(0.3, 7);
-        if (id >= 0) say("A new people arise: the %s.", nat[id].name);
+        if (id >= 0) sayc(CAT_NATIONS, "A new people arise: the %s.", nat[id].name);
     }
     free(pop); free(cells); free(sev); free(megaN);
     if (active == 0) {
         G.stage = ST_FAUNA; G.evo = 300; G.tech = 0; G.pop = 0;
-        say("All civilizations have perished. Life goes on...");
+        sayc(CAT_NATIONS, "All civilizations have perished. Life goes on...");
     }
 }
 
@@ -1288,12 +1292,12 @@ static void update_life(void) {
     G.co2 = clampd(G.co2, 150, 12000);
 
     if (G.stage == ST_BARREN) {
-        if (G.biomass > 0.005) { G.stage = ST_MICROBE; say("Life has taken hold: microbial era."); }
+        if (G.biomass > 0.005) { G.stage = ST_MICROBE; sayc(CAT_LIFE, "Life has taken hold: microbial era."); }
     } else if (G.stage >= ST_MICROBE && G.stage < ST_SAPIENT) {
         G.evo += G.biomass * 3.0 * (G.stage == ST_MICROBE ? 1.5 : 1.0);
-        if (G.stage == ST_MICROBE && G.evo > 60 && G.o2 > 0.5) { G.stage = ST_FLORA; spawn_flora(); say("Plants evolve and begin to colonise the land!"); }
-        else if (G.stage == ST_FLORA && G.evo > 200 && G.o2 > 6) { G.stage = ST_FAUNA; spawn_fauna(); say("Animals appear and graze the planet."); }
-        else if (G.stage == ST_FAUNA && G.evo > 450 && G.biomass > 0.1) { G.stage = ST_SAPIENT; make_sapient(); say("Intelligence emerges..."); }
+        if (G.stage == ST_MICROBE && G.evo > 60 && G.o2 > 0.5) { G.stage = ST_FLORA; spawn_flora(); sayc(CAT_LIFE, "Plants evolve and begin to colonise the land!"); }
+        else if (G.stage == ST_FLORA && G.evo > 200 && G.o2 > 6) { G.stage = ST_FAUNA; spawn_fauna(); sayc(CAT_LIFE, "Animals appear and graze the planet."); }
+        else if (G.stage == ST_FAUNA && G.evo > 450 && G.biomass > 0.1) { G.stage = ST_SAPIENT; make_sapient(); sayc(CAT_LIFE, "Intelligence emerges..."); }
     }
     if (G.stage == ST_SAPIENT) {
         int first = try_found(0.3, 0);
@@ -1301,7 +1305,7 @@ static void update_life(void) {
         if (first >= 0) {
             G.stage = ST_CIV; G.age = 0; G.tech = 1;
             for (int i = 0; i < 2; i++) try_found(0.25, 12);            /* other tribes on other lands */
-            say("Tribes form. Civilization begins (year 0): the %s and others.", nat[first].name);
+            sayc(CAT_NATIONS, "Tribes form. Civilization begins (year 0): the %s and others.", nat[first].name);
         }
     }
 }
@@ -1343,16 +1347,16 @@ static void update_geology(void) {
         int y = rand() % H, x = rand() % W;
         poke(y, x, 1, 25);
         G.co2 += 60;
-        say("A volcano erupts at (%d,%d)!", x, y);
+        sayc(CAT_PLANET, "A volcano erupts at (%d,%d)!", x, y);
     }
     if (frand() < 0.0015) {
         int g = space_guardian();
-        if (g >= 0 && frand() < 0.7) { say("%s deflects an incoming asteroid!", nat[g].name); return; }
+        if (g >= 0 && frand() < 0.7) { sayc(CAT_PLANET, "%s deflects an incoming asteroid!", nat[g].name); return; }
         int y = rand() % H, x = rand() % W;
         poke(y, x, 2, -45);
         kill_area(y, x, 3);
         G.co2 = fmax(150, G.co2 - 100);
-        say("A meteor strikes at (%d,%d)!", x, y);
+        sayc(CAT_PLANET, "A meteor strikes at (%d,%d)!", x, y);
     }
 }
 
@@ -1398,8 +1402,8 @@ static int seed_here(int y, int x) {
             if (kind == K_CARN && herb[ny][nx] < 0.1) continue;
             place(kind, i, ny, nx, 0.3);
         }
-    if (G.stage == ST_BARREN) { G.stage = ST_MICROBE; say("Life begins: %s (%s).", sp[i].common, sp[i].latin); }
-    else say("Seeded %s (%s).", sp[i].common, sp[i].latin);
+    if (G.stage == ST_BARREN) { G.stage = ST_MICROBE; sayc(CAT_LIFE, "Life begins: %s (%s).", sp[i].common, sp[i].latin); }
+    else sayc(CAT_LIFE, "Seeded %s (%s).", sp[i].common, sp[i].latin);
     (void)par;
     return 1;
 }
@@ -1411,10 +1415,10 @@ static void apply_tool(int tool, int cy, int cx) {
     case 0: poke(cy, cx, 2, 30); break;
     case 1: poke(cy, cx, 2, -30); break;
     case 2: if (!seed_here(cy, cx)) { G.energy += tools[tool].cost; return; } break;
-    case 3: poke(cy, cx, 1, 40); G.co2 += 80; say("Volcano!"); break;
-    case 4: poke(cy, cx, 2, -45); kill_area(cy, cx, 3); say("Meteor impact!"); break;
-    case 5: G.co2 = fmin(12000, G.co2 + 300); say("CO2 pumped into the sky."); break;
-    case 6: G.co2 = fmax(150, G.co2 - 300); say("CO2 scrubbed from the sky."); break;
+    case 3: poke(cy, cx, 1, 40); G.co2 += 80; sayc(CAT_PLANET, "Volcano!"); break;
+    case 4: poke(cy, cx, 2, -45); kill_area(cy, cx, 3); sayc(CAT_PLANET, "Meteor impact!"); break;
+    case 5: G.co2 = fmin(12000, G.co2 + 300); sayc(CAT_PLANET, "CO2 pumped into the sky."); break;
+    case 6: G.co2 = fmax(150, G.co2 - 300); sayc(CAT_PLANET, "CO2 scrubbed from the sky."); break;
     }
     update_climate();
 }
@@ -1757,6 +1761,9 @@ typedef struct {
     int key, rev;                             /* current choice; remembered between openings */
     int (*build)(int key, int rev, char (**out)[120]);   /* returns row count, rows are malloc'd */
     int self;                                 /* the key that opens this list; pressing it again closes it */
+    void (*bar)(char *out, size_t n);         /* optional line under the title (filters) */
+    int (*onkey)(int c);                      /* optional extra keys; returns 1 if the list must be rebuilt */
+    const char *foot;                         /* optional footer text (printf format with one %d) */
 } ListView;
 
 /* Returns 0 when closed, or the key ('s', 'n' or 'm') of another list the player asked to jump to. */
@@ -1767,7 +1774,8 @@ static int list_overlay(ListView *v) {
     timeout(-1);
     for (;;) {
         if (dirty) { free(lines); lines = NULL; n = v->build(v->key, v->rev, &lines); top = 0; dirty = 0; }
-        int rows = LINES - 4; if (rows < 1) rows = 1;
+        int off = v->bar ? 1 : 0;
+        int rows = LINES - 4 - off; if (rows < 1) rows = 1;
         if (top > n - rows) top = n - rows;
         if (top < 0) top = 0;
         erase();
@@ -1775,9 +1783,10 @@ static int list_overlay(ListView *v) {
         mvhline(0, 0, ' ', COLS);
         mvprintw(0, 1, "%s | Sort: %s%s", v->title, v->keys[v->key], v->rev ? " (reversed)" : "");
         attroff(A_REVERSE | COLOR_PAIR(C_UI));
-        attron(A_BOLD); mvprintw(1, 1, "%.*s", COLS - 2, v->header); attroff(A_BOLD);
-        for (int i = 0; i < rows && top + i < n; i++) mvprintw(2 + i, 1, "%.*s", COLS - 2, lines[top + i]);
-        mvprintw(LINES - 1, 1, "o/O sort, r reverse, PgUp/PgDn scroll, s/n/m switch list, q/Bksp close (%d)", n);
+        if (v->bar) { char bar[200]; v->bar(bar, sizeof bar); attron(COLOR_PAIR(C_WARN)); mvprintw(1, 1, "%.*s", COLS - 2, bar); attroff(COLOR_PAIR(C_WARN)); }
+        attron(A_BOLD); mvprintw(1 + off, 1, "%.*s", COLS - 2, v->header); attroff(A_BOLD);
+        for (int i = 0; i < rows && top + i < n; i++) mvprintw(2 + off + i, 1, "%.*s", COLS - 2, lines[top + i]);
+        mvprintw(LINES - 1, 1, v->foot ? v->foot : "o/O sort, r reverse, PgUp/PgDn scroll, s/n/m switch list, q/Bksp close (%d)", n);
         refresh();
         int c = getch();
         if (c == 's' || c == 'n' || c == 'm') { if (c != v->self) next = c; break; }      /* own key closes, others switch */
@@ -1791,6 +1800,7 @@ static int list_overlay(ListView *v) {
         else if (c == 'o' || c == '\t') { v->key = (v->key + 1) % v->nkeys; v->rev = 0; dirty = 1; }
         else if (c == 'O' || c == KEY_BTAB) { v->key = (v->key + v->nkeys - 1) % v->nkeys; v->rev = 0; dirty = 1; }
         else if (c == 'r') { v->rev = !v->rev; dirty = 1; }
+        else if (v->onkey && v->onkey(c)) dirty = 1;
     }
     free(lines);
     return next;
@@ -1838,7 +1848,7 @@ static int build_species(int key, int rev, char (**out)[120]) {
 static int show_species(void) {
     static const char *const keys[] = {"Status", "Name", "Kind", "Range", "Newest", "Latin name"};
     static ListView v = {"Species log", "Name                     Latin                    Kind       Status    Cells  Descended from",
-                         keys, 6, 0, 0, build_species, 's'};
+                         keys, 6, 0, 0, build_species, 's', NULL, NULL, NULL};
     return list_overlay(&v);
 }
 
@@ -1891,7 +1901,7 @@ static int build_nations(int key, int rev, char (**out)[120]) {
 static int show_nations(void) {
     static const char *const keys[] = {"Status", "Name", "Tech", "Population", "Territory", "Aggression", "Conquests", "Newest"};
     static ListView v = {"Nations", "Name                               Status     Tech    Pop Cells  Agg  Sci Poll  Won/Lost",
-                         keys, 8, 0, 0, build_nations, 'n'};
+                         keys, 8, 0, 0, build_nations, 'n', NULL, NULL, NULL};
     return list_overlay(&v);
 }
 
@@ -1907,6 +1917,7 @@ static int build_messages(int key, int rev, char (**out)[120]) {
     if (!lines) { *out = NULL; return 0; }
     int n = 0;
     for (int k = 0; k < mlog_n; k++) {
+        if (!(mlog_mask & (1u << mlog[(rev ? (mlog_next - mlog_n + k + LOGMAX * 2) % LOGMAX : (mlog_next - 1 - k + LOGMAX * 2) % LOGMAX)].cat))) continue;
         int e = rev ? (mlog_next - mlog_n + k + LOGMAX * 2) % LOGMAX : (mlog_next - 1 - k + LOGMAX * 2) % LOGMAX;    /* newest first */
         char text[160], cur[120] = "", when[48];
         snprintf(text, sizeof text, "%s", mlog[e].text);
@@ -1930,9 +1941,24 @@ static int build_messages(int key, int rev, char (**out)[120]) {
     return n;
 }
 
+static void messages_bar(char *out, size_t n) {
+    out[0] = 0;
+    int shown = 0;
+    for (int k = 0; k < mlog_n; k++) if (mlog_mask & (1u << mlog[k].cat)) shown++;
+    for (int c = 0; c < CAT_COUNT; c++) appendf(out, n, "%d %s [%c]  ", c + 1, cat_name[c], (mlog_mask >> c) & 1 ? 'x' : ' ');
+    appendf(out, n, "| showing %d of %d", shown, mlog_n);
+}
+
+static int messages_key(int c) {
+    if (c >= '1' && c < '1' + CAT_COUNT) { mlog_mask ^= 1u << (c - '1'); return 1; }
+    if (c == '0' || c == 'a') { mlog_mask = (1u << CAT_COUNT) - 1; return 1; }
+    return 0;
+}
+
 static int show_messages(void) {
     static const char *const keys[] = {"Newest first"};
-    static ListView v = {"Message log", "When             Message", keys, 1, 0, 0, build_messages, 'm'};
+    static ListView v = {"Message log", "When             Message", keys, 1, 0, 0, build_messages, 'm', messages_bar, messages_key,
+                         "1-6 filter, 0 all, r reverse, PgUp/PgDn scroll, s/n/m switch list, q/Bksp close (%d)"};
     return list_overlay(&v);
 }
 
