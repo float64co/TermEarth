@@ -63,7 +63,7 @@ The mouse works too: click a tool to select it, or click the map to move the cur
 Inside either list, `o` or Tab picks the next sort column, `O` the previous one, and `r` reverses the order. Up/Down, PgUp/PgDn, Home and End scroll, and `q` or Backspace closes. The sort you choose is remembered the next time you open the list.
 
 - **Species:** Status (living first, then extinct), Name, Kind, Range, Newest, Latin name.
-- **Nations:** Status (active first), Name, Tech, Population, Territory, Aggression, Conquests, Newest.
+- **Nations:** Status (active first, then `orbital`, then fallen), Name, Tech, Population, Territory, Aggression, Conquests, Newest.
 
 ## Saving and resuming
 

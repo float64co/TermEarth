@@ -15,7 +15,7 @@
 #include <math.h>
 #include <time.h>
 
-#define VERSION "0.0.3"
+#define VERSION "0.0.4"
 #define MAXW 400
 #define MAXH 120
 #define PW 22   /* tools panel width */
@@ -1808,12 +1808,19 @@ static void show_species(void) {
 
 /* ---- nations ---- */
 static int na_key, na_rev;
+/* active nations first, then those living only in orbit, then the fallen */
+static int nat_rank(const Nation *N) { return !N->active ? 2 : (N->orbital && N->cells == 0) ? 1 : 0; }
+static const char *nat_status(const Nation *N) { return !N->active ? "fallen" : (N->orbital && N->cells == 0) ? "orbital" : "active"; }
+
 static int cmp_nat(const void *a, const void *b) {
     int ia = *(const int *)a, ib = *(const int *)b;
     const Nation *x = &nat[ia], *y = &nat[ib];
     int r = 0;
     switch (na_key) {
-    case 0: r = x->active != y->active ? y->active - x->active : (y->tech > x->tech) - (y->tech < x->tech); break;
+    case 0: {
+        int rx = nat_rank(x), ry = nat_rank(y);
+        r = rx != ry ? rx - ry : (y->tech > x->tech) - (y->tech < x->tech); break;
+    }
     case 1: r = strcmp(x->name, y->name); break;
     case 2: r = (y->tech > x->tech) - (y->tech < x->tech); break;
     case 3: r = (y->pop > x->pop) - (y->pop < x->pop); break;
@@ -1835,8 +1842,9 @@ static int build_nations(int key, int rev, char (**out)[120]) {
     qsort(idx, (size_t)n, sizeof(int), cmp_nat);
     for (int i = 0; i < n; i++) {
         const Nation *N = &nat[idx[i]];
-        snprintf(lines[i], 120, "%-34.34s %-7s %6.1f %6.1f %5d %4.2f %4.2f %4.2f %5d/%-5d",
-                 N->name, N->active ? "active" : "fallen", N->tech, N->pop, N->cells, N->agg, N->sci, N->green,
+        char cl[8]; snprintf(cl, sizeof cl, N->active && N->orbital && N->cells == 0 ? "-" : "%d", N->cells);
+        snprintf(lines[i], 120, "%-34.34s %-7s %6.1f %6.1f %5s %4.2f %4.2f %4.2f %5d/%-5d",
+                 N->name, nat_status(N), N->tech, N->pop, cl, N->agg, N->sci, N->green,
                  N->conquests, N->losses);
     }
     free(idx);
