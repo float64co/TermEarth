@@ -15,11 +15,12 @@
 #include <math.h>
 #include <time.h>
 
+#define VERSION "0.0.1"
 #define MAXW 400
 #define MAXH 120
 #define PW 22   /* tools panel width */
 #define MAXSP 240
-#define MAXNAT 6
+#define NAT_LIMIT 30000   /* nations are stored in a growing array; ids fit in a short */
 static int W = 78, H = 18;
 
 enum { B_WATER, B_ICE, B_TUNDRA, B_DESERT, B_GRASS, B_FOREST, B_JUNGLE, B_MOUNT };
@@ -49,7 +50,7 @@ static const Tool tools[] = {
 static float elev[MAXH][MAXW], temp_[MAXH][MAXW], moist[MAXH][MAXW];
 static float life[MAXH][MAXW], herb[MAXH][MAXW], carn[MAXH][MAXW], civ[MAXH][MAXW];
 static short psp[MAXH][MAXW], hsp[MAXH][MAXW], csp[MAXH][MAXW];   /* species per layer, -1 none */
-static signed char civo[MAXH][MAXW];                                /* owning nation, -1 none */
+static short civo[MAXH][MAXW];                                /* owning nation, -1 none */
 static unsigned char biome[MAXH][MAXW];
 
 typedef struct {
@@ -64,17 +65,20 @@ static Species sp[MAXSP];
 static int nsp;
 
 typedef struct {
-    char name[48];
+    char name[64];
     int used, active;
     float sci, agg, grow, green;
     double tech, pop, founded;
     int cells, conquests, losses, hy, hx;
+    int nukes, reclaimed, flooded, enemy;   /* nukes launched, cells raised from sea, enemy cells sunk, last attacker */
 } Nation;
-static Nation nat[MAXNAT];
+static Nation *nat = NULL;      /* grows on demand: any number of nations */
+static int nnats = 0, natcap = 0;
 
 static struct {
     double age;        /* Myr, then years once civilised */
-    double lum, co2, o2, evo, tech, energy;
+    double lum, co2, o2, evo, tech, energy, winter;   /* winter: nuclear-winter cooling in C */
+    int nukes;
     double avg_temp, biomass, pop, ice;
     int stage, won, sapient, nalive, nextinct, nnat;
     long tick;
@@ -145,7 +149,7 @@ static void new_game(unsigned seed) {
     memset(carn, 0, sizeof carn); memset(civ, 0, sizeof civ);
     memset(psp, 0xff, sizeof psp); memset(hsp, 0xff, sizeof hsp);
     memset(csp, 0xff, sizeof csp); memset(civo, 0xff, sizeof civo);
-    memset(sp, 0, sizeof sp); memset(nat, 0, sizeof nat); nsp = 0;
+    memset(sp, 0, sizeof sp); if (nat) memset(nat, 0, sizeof *nat * natcap); nnats = 0; nsp = 0;
     gen_terrain();
     G.age = 1000; G.lum = 0.8; G.co2 = 2500; G.o2 = 0; G.energy = 60;
     G.avg_temp = 10; G.sapient = -1;
@@ -153,10 +157,17 @@ static void new_game(unsigned seed) {
 }
 
 /* ---------- climate ---------- */
+typedef struct { float mo; int idx; } CandT;
+static int cmp_cand(const void *pa, const void *pb) {      /* wettest first, stable by position */
+    const CandT *a = pa, *b = pb;
+    if (a->mo != b->mo) return a->mo < b->mo ? 1 : -1;
+    return (a->idx > b->idx) - (a->idx < b->idx);
+}
+
 static void update_climate(void) {
     static float m[MAXH][MAXW];
     G.lum = 0.75 + 0.25 * fmin(1.0, (G.age < 5000 ? G.age : 5000) / 4600.0);
-    double off = 4.0 * log2(G.co2 / 280.0) + (G.lum - 1.0) * 60.0 - 14.0 * G.ice + 5.0;
+    double off = 4.0 * log2(G.co2 / 280.0) + (G.lum - 1.0) * 60.0 - 14.0 * G.ice - G.winter + 5.0;
 
     for (int y = 0; y < H; y++) {
         double lat = fabs((y + 0.5) / H * 2.0 - 1.0);
@@ -175,6 +186,10 @@ static void update_climate(void) {
             for (int x = 0; x < W; x++)
                 if (elev[y][x] <= 0) m[y][x] = 1.0f;
     }
+    /* Forest is kept exactly as common as desert: deserts are the dry warm land, then the same
+     * number of the wettest remaining temperate cells become forest (everything else is grass). */
+    static CandT cand[MAXH * MAXW];
+    int ncand = 0, ndesert = 0;
     double icecells = 0, tsum = 0;
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
@@ -185,15 +200,20 @@ static void update_climate(void) {
             else if (elev[y][x] > 75) b = t < -2 ? B_ICE : B_MOUNT;
             else if (t < -8) b = B_ICE;
             else if (t < 2) b = B_TUNDRA;
-            else if (mo < 0.22 && t > 8) b = B_DESERT;
-            else if (mo < 0.4) b = B_GRASS;
+            else if (mo < 0.2 && t > 8) { b = B_DESERT; ndesert++; }
             else if (t > 22 && mo > 0.6) b = B_JUNGLE;
-            else if (mo > 0.5) b = B_FOREST;
-            else b = B_GRASS;
+            else {
+                b = B_GRASS;
+                if (mo >= 0.2) { cand[ncand].mo = (float)mo; cand[ncand].idx = y * MAXW + x; ncand++; }
+            }
             biome[y][x] = (unsigned char)b;
             if (b == B_ICE) icecells++;
             tsum += t;
         }
+    if (ndesert > 0 && ncand > 0) {
+        qsort(cand, (size_t)ncand, sizeof(CandT), cmp_cand);
+        for (int i = 0; i < ncand && i < ndesert; i++) biome[cand[i].idx / MAXW][cand[i].idx % MAXW] = B_FOREST;
+    }
     G.ice = icecells / (W * H);
     G.avg_temp = tsum / (W * H);
 }
@@ -559,30 +579,120 @@ static int near_nation(int y, int x, int r) {
     return 0;
 }
 
-static int found_nation(int y, int x) {
-    static const char *PA[] = {"Kar", "Thu", "Vel", "Ora", "Syn", "Mor", "Eld", "Zar", "Bel", "Ith", "Nav", "Ur"};
-    static const char *PB[] = {"an", "ul", "eth", "ora", "ik", "ar", "on", "ium"};
-    static const char *S_WAR[] = {"Empire", "Horde", "Dominion", "Hegemony"};
-    static const char *S_SCI[] = {"Collective", "Technocracy", "Academy"};
-    static const char *S_GRN[] = {"Concord", "Covenant", "Grove"};
-    static const char *S_MID[] = {"Republic", "Union", "Kingdom", "League"};
-    int id = -1;
-    for (int i = 0; i < MAXNAT && id < 0; i++) if (!nat[i].used) id = i;
-    for (int i = 0; i < MAXNAT && id < 0; i++) if (!nat[i].active) id = i;
-    if (id < 0) return -1;
-    Nation *n = &nat[id];
+static const char *roman_num(int n, char *buf, size_t sz) {
+    static const int v[] = {1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1};
+    static const char *r[] = {"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
+    buf[0] = 0;
+    if (n >= 4000) { snprintf(buf, sz, "%d", n); return buf; }
+    for (int i = 0; i < 13; i++) while (n >= v[i]) { strncat(buf, r[i], sz - strlen(buf) - 1); n -= v[i]; }
+    return buf;
+}
+
+static int name_taken(const char *nm) {
+    for (int i = 0; i < nnats; i++) if (!strcmp(nat[i].name, nm)) return 1;
+    return 0;
+}
+
+/* Names are permutations of title + two or three syllables + a government word chosen by the
+ * nation's traits. If a random permutation is taken, try again; if the space is exhausted,
+ * the base name gets a Roman numeral so any number of nations can have distinct names. */
+static void gen_nation_name(Nation *n) {
+    static const char *PA[] = {"Kar", "Thu", "Vel", "Ora", "Syn", "Mor", "Eld", "Zar", "Bel", "Ith", "Nav", "Ur",
+                               "Tal", "Rix", "Oss", "Yth", "Dun", "Gal", "Hesp", "Quor", "Sar", "Brin", "Cael", "Fen"};
+    static const char *PB[] = {"an", "ul", "eth", "ora", "ik", "ar", "on", "ium", "ael", "ush", "ia", "ek", "oro", "an", "ith", "ud"};
+    static const char *PC[] = {"", "", "", "a", "ia", "or", "en", "is"};
+    static const char *S_WAR[] = {"Empire", "Horde", "Dominion", "Hegemony", "Legion", "Imperium", "Warband"};
+    static const char *S_SCI[] = {"Collective", "Technocracy", "Academy", "Syndicate", "Institute", "Conclave"};
+    static const char *S_GRN[] = {"Concord", "Covenant", "Grove", "Commonwealth", "Circle", "Kinship"};
+    static const char *S_MID[] = {"Republic", "Union", "Kingdom", "League", "Confederacy", "Federation", "Realm", "Principality"};
+    static const char *T_WAR[] = {"Grand", "Iron", "Red", "Black"};
+    static const char *T_SCI[] = {"Radiant", "Silver", "Learned"};
+    static const char *T_GRN[] = {"Verdant", "Green", "Quiet"};
+    static const char *T_MID[] = {"Free", "United", "Northern", "Southern", "Eastern", "Western", "Golden"};
+    char base[64];
+    for (int t = 0; t < 80; t++) {
+        const char *suf, *title;
+        if (n->agg > 0.65) { suf = S_WAR[rand() % NELEM(S_WAR)]; title = T_WAR[rand() % NELEM(T_WAR)]; }
+        else if (n->sci > 1.2) { suf = S_SCI[rand() % NELEM(S_SCI)]; title = T_SCI[rand() % NELEM(T_SCI)]; }
+        else if (n->green < 0.6) { suf = S_GRN[rand() % NELEM(S_GRN)]; title = T_GRN[rand() % NELEM(T_GRN)]; }
+        else { suf = S_MID[rand() % NELEM(S_MID)]; title = T_MID[rand() % NELEM(T_MID)]; }
+        char core[32];
+        snprintf(core, sizeof core, "%s%s%s", PA[rand() % NELEM(PA)], PB[rand() % NELEM(PB)], PC[rand() % NELEM(PC)]);
+        if (frand() < 0.4) snprintf(base, sizeof base, "%s %s %s", title, core, suf);
+        else snprintf(base, sizeof base, "%s %s", core, suf);
+        if (!name_taken(base)) { snprintf(n->name, sizeof n->name, "%s", base); return; }
+    }
+    int len = (int)strlen(base), k = 1;                       /* permutations exhausted: number them */
+    for (int i = 0; i < nnats; i++)
+        if (!strncmp(nat[i].name, base, (size_t)len) && (nat[i].name[len] == 0 || nat[i].name[len] == ' ')) k++;
+    for (;; k++) {
+        char rn[24], cand[64];
+        snprintf(cand, sizeof cand, "%.50s %s", base, roman_num(k, rn, sizeof rn));
+        if (!name_taken(cand)) { snprintf(n->name, sizeof n->name, "%s", cand); return; }
+    }
+}
+
+/* append a new nation (inheriting jittered traits from parent, if any); returns its id or -1 */
+static int new_nation(const Nation *parent) {
+    Nation pc; memset(&pc, 0, sizeof pc);
+    if (parent) pc = *parent;                      /* copy first: the array may move when it grows */
+    if (nnats >= NAT_LIMIT) return -1;
+    if (nnats == natcap) {
+        int nc = natcap ? natcap * 2 : 16;
+        Nation *t = realloc(nat, sizeof *t * (size_t)nc);
+        if (!t) return -1;
+        memset(t + natcap, 0, sizeof *t * (size_t)(nc - natcap));
+        nat = t; natcap = nc;
+    }
+    Nation *n = &nat[nnats];
     memset(n, 0, sizeof *n);
-    n->used = n->active = 1;
-    n->sci = (float)(0.7 + frand() * 0.8); n->agg = (float)frand();
-    n->grow = (float)(0.7 + frand() * 0.7); n->green = (float)(0.4 + frand() * 1.1);
-    n->tech = 1; n->hy = y; n->hx = x; n->founded = G.stage == ST_CIV ? G.age : 0;
-    const char *suf = n->agg > 0.65 ? S_WAR[rand() % 4] : n->sci > 1.2 ? S_SCI[rand() % 3]
-                    : n->green < 0.6 ? S_GRN[rand() % 3] : S_MID[rand() % 4];
-    snprintf(n->name, sizeof n->name, "%s%s %s", PA[rand() % NELEM(PA)], PB[rand() % NELEM(PB)], suf);
-    for (int i = 0; i < MAXNAT; i++)                      /* keep names distinct */
-        if (i != id && nat[i].used && !strcmp(nat[i].name, n->name)) n->name[0] = 'Q';
-    civ[y][x] = 0.2f; civo[y][x] = (signed char)id;
+    n->used = n->active = 1; n->enemy = -1;
+    if (parent) {
+        n->sci = (float)clampd(pc.sci + rsym() * 0.15, 0.6, 1.5); n->agg = (float)clampd(pc.agg + rsym() * 0.2, 0, 1);
+        n->grow = (float)clampd(pc.grow + rsym() * 0.15, 0.7, 1.4); n->green = (float)clampd(pc.green + rsym() * 0.2, 0.4, 1.5);
+        n->tech = pc.tech * 0.85;
+    } else {
+        n->sci = (float)(0.7 + frand() * 0.8); n->agg = (float)frand();
+        n->grow = (float)(0.7 + frand() * 0.7); n->green = (float)(0.4 + frand() * 1.1);
+        n->tech = 1;
+    }
+    n->founded = G.stage == ST_CIV ? G.age : 0;
+    gen_nation_name(n);
+    return nnats++;
+}
+
+static int found_nation(int y, int x) {
+    int id = new_nation(NULL);
+    if (id < 0) return -1;
+    nat[id].hy = y; nat[id].hx = x;
+    civ[y][x] = 0.2f; civo[y][x] = (short)id;
     return id;
+}
+
+static int nat_dist(int y1, int x1, int y2, int x2) {
+    int dy = abs(y1 - y2), dx = abs(x1 - x2);
+    if (dx > W - dx) dx = W - dx;
+    return dy > dx ? dy : dx;
+}
+
+/* a province of a large nation declares independence */
+static void secede(int o) {
+    int sy = -1, sx = -1;
+    for (int t = 0; t < 80 && sy < 0; t++) {
+        int y = rand() % H, x = rand() % W;
+        if (civo[y][x] == o && civ[y][x] > 0.1 && nat_dist(y, x, nat[o].hy, nat[o].hx) >= 8) { sy = y; sx = x; }
+    }
+    if (sy < 0) return;
+    int id = new_nation(&nat[o]);
+    if (id < 0) return;
+    nat[id].hy = sy; nat[id].hx = sx;
+    for (int dy = -3; dy <= 3; dy++)
+        for (int dx = -3; dx <= 3; dx++) {
+            int y = sy + dy; if (y < 0 || y >= H) continue;
+            int x = wrapx(sx + dx);
+            if (civo[y][x] == o) civo[y][x] = (short)id;
+        }
+    say("%s breaks away from %s!", nat[id].name, nat[o].name);
 }
 
 static int era_of(double tech) { return tech < 10 ? 0 : tech < 30 ? 1 : tech < 60 ? 2 : tech < 100 ? 3 : 4; }
@@ -596,8 +706,105 @@ static int try_found(double min_life, int spacing) {
     return -1;
 }
 
+/* ---------- advanced-nation powers ---------- */
+#define TECH_CLIMATE 60    /* carbon capture / greenhouse control */
+#define TECH_LAND    70    /* land reclamation */
+#define TECH_FLOOD   80    /* sinking enemy coasts (aggressive nations) */
+#define TECH_NUKES   90    /* nuclear weapons (aggressive nations) */
+
+static int random_cell_of(int o, int *ry, int *rx) {
+    for (int t = 0; t < 100; t++) {
+        int y = rand() % H, x = rand() % W;
+        if (civo[y][x] == o && civ[y][x] > 0.1) { *ry = y; *rx = x; return 1; }
+    }
+    return 0;
+}
+
+/* a random cell held by some other active nation; if near is set, one next to (y0,x0)'s neighbourhood */
+static int enemy_cell(int o, int *ry, int *rx) {
+    for (int t = 0; t < 120; t++) {
+        int y = rand() % H, x = rand() % W, p = civo[y][x];
+        if (p >= 0 && p != o && nat[p].active && civ[y][x] > 0.05) { *ry = y; *rx = x; return p; }
+    }
+    return -1;
+}
+
+static void nuke(int o, int p, int ty, int tx) {
+    Nation *N = &nat[o], *P = &nat[p];
+    for (int dy = -2; dy <= 2; dy++)
+        for (int dx = -2; dx <= 2; dx++) {
+            int y = ty + dy; if (y < 0 || y >= H) continue;
+            int x = wrapx(tx + dx);
+            civ[y][x] = 0; civo[y][x] = -1;
+            life[y][x] *= 0.15f; herb[y][x] *= 0.15f; carn[y][x] *= 0.15f;
+        }
+    P->tech = fmax(1.0, P->tech - 3);
+    P->enemy = o; N->nukes++; G.nukes++;
+    G.winter = fmin(25.0, G.winter + 3.0);
+    say("%s launches nuclear weapons at %s!", N->name, P->name);
+}
+
+static void nation_powers(int i) {
+    Nation *N = &nat[i];
+    int y, x;
+    /* climate management: hold the planet inside a comfortable band */
+    if (N->tech >= TECH_CLIMATE && frand() < 0.2) {
+        double amt = clampd(N->pop * 4.0, 10, 120);
+        if (G.avg_temp > 24 || G.co2 > 3000) {
+            G.co2 = fmax(150, G.co2 - amt);
+            if (frand() < 0.05) say("%s runs a carbon-capture programme.", N->name);
+        } else if (G.avg_temp < 8) {
+            G.co2 = fmin(12000, G.co2 + amt);
+            if (frand() < 0.05) say("%s releases greenhouse gases to warm the world.", N->name);
+        }
+    }
+    /* land reclamation: raise shallow sea next to our territory */
+    if (N->tech >= TECH_LAND && frand() < 0.03 * N->grow && random_cell_of(i, &y, &x)) {
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++) {
+                int ny = clampy(y + dy), nx = wrapx(x + dx);
+                if (elev[ny][nx] <= 0 && elev[ny][nx] > -45) {
+                    elev[ny][nx] = 8; N->reclaimed++;
+                    if (frand() < 0.1) say("%s reclaims land from the sea.", N->name);
+                    dy = 2; break;
+                }
+            }
+    }
+    /* sinking enemy coastlines */
+    if (N->tech >= TECH_FLOOD && N->agg > 0.5 && frand() < 0.02 * N->agg) {
+        int ey, ex, p = enemy_cell(i, &ey, &ex);
+        if (p >= 0) {
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    int ny = clampy(ey + dy), nx = wrapx(ex + dx);
+                    if (civo[ny][nx] == p) {
+                        elev[ny][nx] = -20; civ[ny][nx] = 0; civo[ny][nx] = -1;
+                        life[ny][nx] = 0; herb[ny][nx] = 0; carn[ny][nx] = 0;
+                    }
+                }
+            N->flooded++;
+            if (frand() < 0.25) say("%s floods land belonging to %s!", N->name, nat[p].name);
+        }
+    }
+    /* nuclear war: unprovoked from hawks, retaliation from anyone not entirely peaceful */
+    if (N->tech >= TECH_NUKES) {
+        int target = -1;
+        if (N->enemy >= 0 && N->enemy != i && nat[N->enemy].active && N->agg > 0.3 && frand() < 0.1) target = N->enemy;
+        else if (N->agg > 0.65 && frand() < 0.004 * N->agg) target = -2;
+        if (target != -1) {
+            int ty, tx, p = -1;
+            if (target >= 0) { for (int t = 0; t < 120; t++) { int yy = rand() % H, xx = rand() % W; if (civo[yy][xx] == target) { ty = yy; tx = xx; p = target; break; } } }
+            else p = enemy_cell(i, &ty, &tx);
+            if (p >= 0) nuke(i, p, ty, tx);
+            N->enemy = -1;
+        }
+    }
+}
+
 static void update_nations(void) {
-    double pop[MAXNAT] = {0}; int cells[MAXNAT] = {0};
+    int n0 = nnats;
+    double *pop = calloc((size_t)n0 + 1, sizeof *pop); int *cells = calloc((size_t)n0 + 1, sizeof *cells);
+    if (!pop || !cells) { free(pop); free(cells); return; }
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             double c = civ[y][x];
@@ -617,14 +824,14 @@ static void update_nations(void) {
                     int nb = biome[ny][nx];
                     if (nb != B_WATER && nb != B_ICE) {
                         int p = civo[ny][nx];
-                        if (civ[ny][nx] < 0.05 || p < 0) { civ[ny][nx] = 0.08f; civo[ny][nx] = (signed char)o; }
+                        if (civ[ny][nx] < 0.05 || p < 0) { civ[ny][nx] = 0.08f; civo[ny][nx] = (short)o; }
                         else if (p != o && nat[p].active) {
                             Nation *P = &nat[p];
                             if (frand() < N->agg * 0.5 + 0.02) {               /* war */
                                 double atk = c * (1 + N->tech * 0.02) * (0.7 + frand() * 0.6);
                                 double def = civ[ny][nx] * (1 + P->tech * 0.02) * (0.7 + frand() * 0.6) * 1.1;
                                 if (atk > def) {
-                                    civ[ny][nx] *= 0.5f; civo[ny][nx] = (signed char)o; c -= 0.05;
+                                    civ[ny][nx] *= 0.5f; civo[ny][nx] = (short)o; c -= 0.05;
                                     N->conquests++; P->losses++;
                                     if (frand() < 0.15) say("%s seizes land from %s!", N->name, P->name);
                                 } else c -= 0.1;
@@ -640,7 +847,7 @@ static void update_nations(void) {
             else { civ[y][x] = (float)clampd(c, 0, 1); pop[civo[y][x]] += civ[y][x]; cells[civo[y][x]]++; }
         }
     int active = 0; double best = 0, total = 0;
-    for (int i = 0; i < MAXNAT; i++) {
+    for (int i = 0; i < n0; i++) {
         Nation *N = &nat[i];
         if (!N->active) continue;
         N->pop = pop[i]; N->cells = cells[i];
@@ -657,10 +864,14 @@ static void update_nations(void) {
         if (N->tech >= 100 && !G.won) { G.won = 1; say("%s reaches the stars! YOU WIN! (keep playing if you like)", N->name); }
     }
     G.nnat = active; G.pop = total; G.tech = best;
-    if (active < MAXNAT && active > 0 && frand() < 0.004) {
+    for (int i = 0; i < n0; i++) if (nat[i].active) nation_powers(i);
+    for (int i = 0; i < n0; i++)                        /* big nations can fracture */
+        if (nat[i].active && nat[i].cells >= 40 && frand() < 0.003) secede(i);
+    if (active > 0 && frand() < 0.004) {
         int id = try_found(0.3, 7);
         if (id >= 0) say("A new people arise: the %s.", nat[id].name);
     }
+    free(pop); free(cells);
     if (active == 0) {
         G.stage = ST_FAUNA; G.evo = 300; G.tech = 0; G.pop = 0;
         say("All civilizations have perished. Life goes on...");
@@ -753,6 +964,7 @@ static void update_geology(void) {
 static void step(void) {
     G.tick++;
     G.energy = fmin(100.0, G.energy + 1.5);
+    G.winter *= 0.97;
     update_geology();
     update_climate();
     update_life();
@@ -874,6 +1086,15 @@ static void describe_nation(const Nation *N, double amt, char *out, size_t n) {
             N->sci > 1.2 ? "scholarly" : N->sci < 0.9 ? "traditional" : "inventive",
             N->green < 0.7 ? "reverent of nature" : N->green > 1.2 ? "heavily industrial" : "pragmatic");
     if (G.sapient >= 0) appendf(out, n, " A people of the %s.", sp[G.sapient].common);
+    if (N->tech >= TECH_CLIMATE) {
+        appendf(out, n, " Powers: climate control");
+        if (N->tech >= TECH_LAND) appendf(out, n, ", land reclamation");
+        if (N->tech >= TECH_FLOOD && N->agg > 0.5) appendf(out, n, ", coastal flooding");
+        if (N->tech >= TECH_NUKES && N->agg > 0.3) appendf(out, n, ", nuclear arms");
+        appendf(out, n, ".");
+        if (N->nukes || N->reclaimed || N->flooded)
+            appendf(out, n, " Record: %d nukes launched, %d cells raised, %d enemy cells sunk.", N->nukes, N->reclaimed, N->flooded);
+    }
     appendf(out, n, " Population %.0f, tech %.0f, %d regions, %d conquests, %d losses. Local density %s.",
             N->pop, N->tech, N->cells, N->conquests, N->losses, dens_word(amt));
 }
@@ -925,13 +1146,13 @@ static void cell_glyph(int view, int y, int x, chtype *ch) {
         *ch = g | COLOR_PAIR(C_CIV0 + s % 6) | A_BOLD; return;
     }
     case V_CIV: {
-        if (city) { double c = civ[y][x]; *ch = (c < 0.3 ? 'o' : c < 0.7 ? 'O' : '#') | COLOR_PAIR(C_CIV0 + own) | A_BOLD; return; }
+        if (city) { double c = civ[y][x]; *ch = (c < 0.3 ? 'o' : c < 0.7 ? 'O' : '#') | COLOR_PAIR(C_CIV0 + own % 6) | A_BOLD; return; }
         *ch = (elev[y][x] <= 0 ? '~' : '.') | COLOR_PAIR(elev[y][x] <= 0 ? C_WATER : C_DEAD) | (elev[y][x] <= 0 ? 0 : A_BOLD);
         return;
     }
     default: break;
     }
-    if (city) { *ch = (civ[y][x] > 0.5 ? '#' : 'o') | COLOR_PAIR(C_CIV0 + own) | A_BOLD; return; }
+    if (city) { *ch = (civ[y][x] > 0.5 ? '#' : 'o') | COLOR_PAIR(C_CIV0 + own % 6) | A_BOLD; return; }
     switch (b) {
     case B_WATER: *ch = '~' | COLOR_PAIR(l > 0.1 ? C_TUNDRA : C_WATER) | (elev[y][x] < -50 ? 0 : A_BOLD); break;
     case B_ICE: *ch = '*' | COLOR_PAIR(C_ICE) | A_BOLD; break;
@@ -952,8 +1173,21 @@ static void cell_glyph(int view, int y, int x, chtype *ch) {
 }
 
 static int info_sel = 0;
+#define C_BOX (C_CIV0 + 6)
+#define C_BOXTXT (C_CIV0 + 7)   /* white body text inside the info box */
 
-static void draw_infobox(int cy, int cx) {
+/* colour of the cell under the cursor, as drawn in the current view */
+static short cell_color(int view, int y, int x) {
+    chtype ch; cell_glyph(view, y, x, &ch);
+    short fg = COLOR_WHITE, bg = -1;
+    if (has_colors() && pair_content((short)PAIR_NUMBER(ch & A_COLOR), &fg, &bg) == OK) {
+        if ((ch & A_CHARTEXT) == ' ' && bg >= 0) fg = bg;      /* filled cells (temperature view) */
+        if (fg < 0 || fg == COLOR_BLACK) fg = COLOR_WHITE;     /* default/black would vanish on black */
+    }
+    return fg;
+}
+
+static void draw_infobox(int view, int cy, int cx) {
     Layer ly[4];
     int nly = layers_at(cy, cx, ly);
     if (!nly) return;
@@ -988,7 +1222,8 @@ static void draw_infobox(int cy, int cx) {
     if (x0 + bw > PW + W) x0 = PW + W - bw;
     if (y0 < 1) y0 = 1;
     if (y0 + bh > 1 + H) y0 = 1 + H - bh;
-    attron(COLOR_PAIR(C_UI) | A_BOLD);
+    if (has_colors()) { init_pair(C_BOX, cell_color(view, cy, cx), COLOR_BLACK); init_pair(C_BOXTXT, COLOR_WHITE, COLOR_BLACK); }
+    attron(COLOR_PAIR(C_BOX) | A_BOLD);
     for (int y = 0; y < bh; y++) {
         move(y0 + y, x0);
         for (int x = 0; x < bw; x++) {
@@ -1004,16 +1239,17 @@ static void draw_infobox(int cy, int cx) {
     }
     int tl = (int)strlen(title); if (tl > inner) tl = inner;
     mvprintw(y0 + 1, x0 + 2 + (inner - tl) / 2, "%.*s", tl, title);
-    attroff(A_BOLD);
+    attroff(COLOR_PAIR(C_BOX) | A_BOLD);
+    attron(COLOR_PAIR(C_BOXTXT) | A_BOLD);                       /* body text: bright white */
     for (int i = 0; i < nl; i++) mvprintw(y0 + 3 + i, x0 + 2, "%s", lines[i]);
-    attroff(COLOR_PAIR(C_UI));
+    attroff(COLOR_PAIR(C_BOXTXT) | A_BOLD);
 }
 
 static void draw(int view, int cy, int cx, int tool, int paused, int speed) {
     erase();
     attron(A_REVERSE | COLOR_PAIR(C_UI));
     mvhline(0, 0, ' ', COLS);
-    mvprintw(0, 1, "TermEarth | [Tab] View: %s | [Space] %s | [-/+] Speed x%d | [s] Species [c] Nations [i] Layer | [w] Save [o] Open | [n] New [q] Quit",
+    mvprintw(0, 1, "TermEarth | [Tab] View: %s | [Space] %s | [-/+] Speed x%d | [s] Species [n] Nations [i] Layer | [w] Save [o] Open | [q] Quit",
              view_name[view], paused ? "Resume" : "Pause", speed);
     attroff(A_REVERSE | COLOR_PAIR(C_UI));
     attron(COLOR_PAIR(C_UI));
@@ -1042,14 +1278,15 @@ static void draw(int view, int cy, int cx, int tool, int paused, int speed) {
             if (y == cy && x == cx) ch |= A_REVERSE;
             mvaddch(y + 1, x + PW, ch);
         }
-    draw_infobox(cy, cx);
+    draw_infobox(view, cy, cx);
     int r = H + 1;
     attron(COLOR_PAIR(C_UI));
     mvprintw(r++, PW, "%s %.0f%s | %s | Temp %.1fC | CO2 %.0f | O2 %.1f%% | Life %.0f%% | Ice %.0f%%",
              G.stage == ST_CIV ? "Year" : "Age", G.age, G.stage == ST_CIV ? "" : " Myr",
              stage_name[G.stage], G.avg_temp, G.co2, G.o2, G.biomass * 100, G.ice * 100);
-    mvprintw(r++, PW, "Evo %.0f | Best tech %.1f/100 | Pop %.1f | %s",
-             G.evo, G.tech, G.pop, paused ? "PAUSED" : "running");
+    mvprintw(r++, PW, "Evo %.0f | Best tech %.1f/100 | Pop %.1f | %s%s",
+             G.evo, G.tech, G.pop, paused ? "PAUSED" : "running", "");
+    if (G.winter > 1) { attron(COLOR_PAIR(C_WARN)); printw(" | Nuclear winter -%.0fC (%d nukes)", G.winter, G.nukes); attroff(COLOR_PAIR(C_WARN)); }
     attroff(COLOR_PAIR(C_UI));
     mvprintw(r++, PW, "(%d,%d) %s elev %.0f temp %.1fC moist %.2f", cx, cy, biome_name[biome[cy][cx]],
              elev[cy][cx], temp_[cy][cx], moist[cy][cx]);
@@ -1060,64 +1297,141 @@ static void draw(int view, int cy, int cx, int tool, int paused, int speed) {
 }
 
 /* scrolling full-screen list */
-static void list_overlay(const char *title, const char *header, char (*lines)[120], int n) {
-    int top = 0;
+/* A scrolling full-screen list whose sort column and direction the player can change. */
+typedef struct {
+    const char *title, *header;
+    const char *const *keys; int nkeys;       /* sortable columns */
+    int key, rev;                             /* current choice; remembered between openings */
+    int (*build)(int key, int rev, char (**out)[120]);   /* returns row count, rows are malloc'd */
+} ListView;
+
+static void list_overlay(ListView *v) {
+    char (*lines)[120] = NULL;
+    int n = 0, top = 0, dirty = 1;
     timeout(-1);
     for (;;) {
+        if (dirty) { free(lines); lines = NULL; n = v->build(v->key, v->rev, &lines); top = 0; dirty = 0; }
         int rows = LINES - 4; if (rows < 1) rows = 1;
         if (top > n - rows) top = n - rows;
         if (top < 0) top = 0;
         erase();
         attron(A_REVERSE | COLOR_PAIR(C_UI));
         mvhline(0, 0, ' ', COLS);
-        mvprintw(0, 1, "%s", title);
+        mvprintw(0, 1, "%s | Sort: %s%s", v->title, v->keys[v->key], v->rev ? " (reversed)" : "");
         attroff(A_REVERSE | COLOR_PAIR(C_UI));
-        attron(A_BOLD); mvprintw(1, 1, "%s", header); attroff(A_BOLD);
+        attron(A_BOLD); mvprintw(1, 1, "%.*s", COLS - 2, v->header); attroff(A_BOLD);
         for (int i = 0; i < rows && top + i < n; i++) mvprintw(2 + i, 1, "%.*s", COLS - 2, lines[top + i]);
-        mvprintw(LINES - 1, 1, "Up/Down, PgUp/PgDn scroll | q or Esc closes   (%d entries)", n);
+        mvprintw(LINES - 1, 1, "o/Tab next sort, O prev sort, r reverse | Up/Down, PgUp/PgDn scroll | q or Backspace closes (%d entries)", n);
         refresh();
         int c = getch();
-        if (c == 'q' || c == 'Q' || c == 27 || c == 's' || c == 'c') return;
+        if (c == 'q' || c == 'Q' || c == 27 || c == 's' || c == 'n' || c == KEY_BACKSPACE || c == 127 || c == 8) break;
         if (c == KEY_UP || c == 'k') top--;
         else if (c == KEY_DOWN || c == 'j') top++;
         else if (c == KEY_PPAGE) top -= rows;
         else if (c == KEY_NPAGE) top += rows;
+        else if (c == KEY_HOME) top = 0;
+        else if (c == KEY_END) top = n;
+        else if (c == 'o' || c == '\t') { v->key = (v->key + 1) % v->nkeys; v->rev = 0; dirty = 1; }
+        else if (c == 'O' || c == KEY_BTAB) { v->key = (v->key + v->nkeys - 1) % v->nkeys; v->rev = 0; dirty = 1; }
+        else if (c == 'r') { v->rev = !v->rev; dirty = 1; }
     }
+    free(lines);
 }
 
+/* ---- species ---- */
+static int sp_key, sp_rev;
 static int cmp_sp(const void *a, const void *b) {
-    const Species *x = &sp[*(const int *)a], *y = &sp[*(const int *)b];
-    if (x->alive != y->alive) return y->alive - x->alive;
-    if (x->alive) return y->ncells - x->ncells;
-    return (y->died_tick > x->died_tick) - (y->died_tick < x->died_tick);
+    int ia = *(const int *)a, ib = *(const int *)b;
+    const Species *x = &sp[ia], *y = &sp[ib];
+    int r = 0;
+    switch (sp_key) {
+    case 0:                                                   /* status: living first, biggest range first */
+        if (x->alive != y->alive) r = y->alive - x->alive;
+        else if (x->alive) r = y->ncells - x->ncells;
+        else r = (y->died_tick > x->died_tick) - (y->died_tick < x->died_tick);
+        break;
+    case 1: r = strcmp(x->common, y->common); break;
+    case 2: r = x->kind != y->kind ? x->kind - y->kind : y->ncells - x->ncells; break;
+    case 3: r = y->ncells - x->ncells; break;
+    case 4: r = (y->born_tick > x->born_tick) - (y->born_tick < x->born_tick); break;
+    case 5: r = strcmp(x->latin, y->latin); break;
+    }
+    if (sp_rev) r = -r;
+    return r ? r : ia - ib;
 }
 
-static void show_species(void) {
-    static char lines[MAXSP + 4][120]; int idx[MAXSP], n = 0;
+static int build_species(int key, int rev, char (**out)[120]) {
+    int *idx = malloc(sizeof(int) * ((size_t)nsp + 1)), n = 0;
+    char (*lines)[120] = malloc(sizeof *lines * ((size_t)nsp + 1));
+    if (!idx || !lines) { free(idx); free(lines); *out = NULL; return 0; }
     for (int i = 0; i < nsp; i++) if (sp[i].used) idx[n++] = i;
-    qsort(idx, n, sizeof(int), cmp_sp);
+    sp_key = key; sp_rev = rev;
+    qsort(idx, (size_t)n, sizeof(int), cmp_sp);
     for (int i = 0; i < n; i++) {
         const Species *s = &sp[idx[i]];
         snprintf(lines[i], 120, "%-24.24s %-24.24s %-10s %-9s %5d  %s", s->common, s->latin, kind_name[s->kind],
                  s->alive ? "alive" : "EXTINCT", s->ncells, s->parent_name[0] ? s->parent_name : "-");
     }
-    list_overlay("Species log", "Name                     Latin                    Kind       Status    Cells  Descended from", lines, n);
+    free(idx);
+    *out = lines;
+    return n;
+}
+
+static void show_species(void) {
+    static const char *const keys[] = {"Status", "Name", "Kind", "Range", "Newest", "Latin name"};
+    static ListView v = {"Species log", "Name                     Latin                    Kind       Status    Cells  Descended from",
+                         keys, 6, 0, 0, build_species};
+    list_overlay(&v);
+}
+
+/* ---- nations ---- */
+static int na_key, na_rev;
+static int cmp_nat(const void *a, const void *b) {
+    int ia = *(const int *)a, ib = *(const int *)b;
+    const Nation *x = &nat[ia], *y = &nat[ib];
+    int r = 0;
+    switch (na_key) {
+    case 0: r = x->active != y->active ? y->active - x->active : (y->tech > x->tech) - (y->tech < x->tech); break;
+    case 1: r = strcmp(x->name, y->name); break;
+    case 2: r = (y->tech > x->tech) - (y->tech < x->tech); break;
+    case 3: r = (y->pop > x->pop) - (y->pop < x->pop); break;
+    case 4: r = y->cells - x->cells; break;
+    case 5: r = (y->agg > x->agg) - (y->agg < x->agg); break;
+    case 6: r = y->conquests - x->conquests; break;
+    case 7: r = ib - ia; break;                               /* newest first */
+    }
+    if (na_rev) r = -r;
+    return r ? r : ia - ib;
+}
+
+static int build_nations(int key, int rev, char (**out)[120]) {
+    int *idx = malloc(sizeof(int) * ((size_t)nnats + 1)), n = 0;
+    char (*lines)[120] = malloc(sizeof *lines * ((size_t)nnats + 1));
+    if (!idx || !lines) { free(idx); free(lines); *out = NULL; return 0; }
+    for (int i = 0; i < nnats; i++) if (nat[i].used) idx[n++] = i;
+    na_key = key; na_rev = rev;
+    qsort(idx, (size_t)n, sizeof(int), cmp_nat);
+    for (int i = 0; i < n; i++) {
+        const Nation *N = &nat[idx[i]];
+        snprintf(lines[i], 120, "%-34.34s %-7s %6.1f %6.1f %5d %4.2f %4.2f %4.2f %5d/%-5d",
+                 N->name, N->active ? "active" : "fallen", N->tech, N->pop, N->cells, N->agg, N->sci, N->green,
+                 N->conquests, N->losses);
+    }
+    free(idx);
+    *out = lines;
+    return n;
 }
 
 static void show_nations(void) {
-    static char lines[MAXNAT + 2][120]; int n = 0;
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < MAXNAT; i++)
-            if (nat[i].used && nat[i].active == (pass == 0))
-                snprintf(lines[n++], 120, "%-26.26s %-8s %6.1f %6.1f %5d %4.2f %4.2f %4.2f %5d/%-5d",
-                         nat[i].name, nat[i].active ? "active" : "fallen", nat[i].tech, nat[i].pop,
-                         nat[i].cells, nat[i].agg, nat[i].sci, nat[i].green, nat[i].conquests, nat[i].losses);
-    list_overlay("Nations", "Name                       Status     Tech    Pop Cells  Agg  Sci Poll  Won/Lost", lines, n);
+    static const char *const keys[] = {"Status", "Name", "Tech", "Population", "Territory", "Aggression", "Conquests", "Newest"};
+    static ListView v = {"Nations", "Name                               Status     Tech    Pop Cells  Agg  Sci Poll  Won/Lost",
+                         keys, 8, 0, 0, build_nations};
+    list_overlay(&v);
 }
 
 /* ================= save / load ================= */
-#define SAVE_MAGIC "TERMEARTHSAV1"
-typedef struct { char magic[16]; unsigned szG, szSp, szNat, maxsp, maxnat, w, h; } SaveHdr;
+#define SAVE_MAGIC "TERMEARTHSAV2"
+typedef struct { char magic[16]; unsigned szG, szSp, szNat, maxsp, w, h; } SaveHdr;
 static char save_path[256] = "";
 
 static const char *save_game(const char *path) {
@@ -1128,10 +1442,10 @@ static const char *save_game(const char *path) {
     SaveHdr h; memset(&h, 0, sizeof h);
     snprintf(h.magic, sizeof h.magic, "%s", SAVE_MAGIC);
     h.szG = sizeof G; h.szSp = sizeof(Species); h.szNat = sizeof(Nation);
-    h.maxsp = MAXSP; h.maxnat = MAXNAT; h.w = (unsigned)W; h.h = (unsigned)H;
+    h.maxsp = MAXSP; h.w = (unsigned)W; h.h = (unsigned)H;
     int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(&G, sizeof G, 1, f) == 1 &&
              fwrite(&nsp, sizeof nsp, 1, f) == 1 && fwrite(sp, sizeof sp, 1, f) == 1 &&
-             fwrite(nat, sizeof nat, 1, f) == 1;
+             fwrite(&nnats, sizeof nnats, 1, f) == 1 && (nnats == 0 || fwrite(nat, sizeof *nat, (size_t)nnats, f) == (size_t)nnats);
 #define PUT(arr) for (int y = 0; ok && y < H; y++) ok = fwrite(arr[y], sizeof arr[y][0], W, f) == (size_t)W;
     PUT(elev) PUT(life) PUT(herb) PUT(carn) PUT(civ) PUT(psp) PUT(hsp) PUT(csp) PUT(civo)
 #undef PUT
@@ -1155,13 +1469,16 @@ static const char *load_game(const char *path) {
     const char *err = NULL;
     if (strncmp(h.magic, SAVE_MAGIC, sizeof SAVE_MAGIC) != 0) err = "not a TermEarth save";
     else if (h.szG != sizeof G || h.szSp != sizeof(Species) || h.szNat != sizeof(Nation) ||
-             h.maxsp != MAXSP || h.maxnat != MAXNAT) err = "save was made by an incompatible version";
+             h.maxsp != MAXSP) err = "save was made by an incompatible version";
     else if (h.w < 1 || h.w > MAXW || h.h < 1 || h.h > MAXH) err = "save has invalid world size";
     if (!err) {
         size_t cells = (size_t)h.w * h.h;
-        size_t need = sizeof h + sizeof G + sizeof nsp + sizeof sp + sizeof nat +
-                      cells * (5 * sizeof(float) + 3 * sizeof(short) + sizeof(signed char));
-        if ((size_t)len != need) err = "save file is truncated or corrupt";
+        size_t off = sizeof h + sizeof G + sizeof nsp + sizeof sp;
+        int nn = -1;
+        if ((size_t)len >= off + sizeof nn) memcpy(&nn, buf + off, sizeof nn);
+        size_t need = off + sizeof nn + (nn >= 0 ? (size_t)nn * sizeof(Nation) : 0) +
+                      cells * (5 * sizeof(float) + 4 * sizeof(short));
+        if (nn < 0 || nn > NAT_LIMIT || (size_t)len != need) err = "save file is truncated or corrupt";
     }
     if (err) { free(buf); return err; }
 
@@ -1170,7 +1487,14 @@ static const char *load_game(const char *path) {
     memcpy(&G, p, sizeof G); p += sizeof G;
     memcpy(&new_nsp, p, sizeof new_nsp); p += sizeof new_nsp;
     memcpy(sp, p, sizeof sp); p += sizeof sp;
-    memcpy(nat, p, sizeof nat); p += sizeof nat;
+    int nn; memcpy(&nn, p, sizeof nn); p += sizeof nn;
+    if (nn > natcap) {
+        Nation *t = realloc(nat, sizeof *t * (size_t)(nn ? nn : 1));
+        if (!t) { free(buf); return "out of memory"; }       /* nothing has been replaced yet except G/sp */
+        nat = t; natcap = nn ? nn : 1;
+    }
+    if (nn) memcpy(nat, p, sizeof *nat * (size_t)nn);
+    p += sizeof *nat * (size_t)nn; nnats = nn;
     nsp = new_nsp < 0 ? 0 : new_nsp > MAXSP ? MAXSP : new_nsp;
     W = w; H = hh;
 #define GET(arr) for (int y = 0; y < H; y++) { memcpy(arr[y], p, sizeof arr[y][0] * W); p += sizeof arr[y][0] * W; }
@@ -1183,7 +1507,7 @@ static const char *load_game(const char *path) {
             if (psp[y][x] >= nsp) psp[y][x] = -1;
             if (hsp[y][x] >= nsp) hsp[y][x] = -1;
             if (csp[y][x] >= nsp) csp[y][x] = -1;
-            if (civo[y][x] >= MAXNAT) civo[y][x] = -1;
+            if (civo[y][x] >= nnats) civo[y][x] = -1;
         }
     if (G.stage < 0 || G.stage > ST_CIV) G.stage = ST_BARREN;
     if (G.sapient >= nsp) G.sapient = -1;
@@ -1224,7 +1548,7 @@ static void calc_dims(int *w, int *h) {
 
 /* resample the world to new dimensions (nearest neighbour) */
 static void resize_world(int nw, int nh) {
-    static float tmp[MAXH][MAXW]; static short tms[MAXH][MAXW]; static signed char tmc[MAXH][MAXW];
+    static float tmp[MAXH][MAXW]; static short tms[MAXH][MAXW]; static short tmc[MAXH][MAXW];
     if (nw == W && nh == H) return;
     float (*fa[])[MAXW] = {elev, life, herb, carn, civ};
     short (*sa[])[MAXW] = {psp, hsp, csp};
@@ -1242,7 +1566,7 @@ static void resize_world(int nw, int nh) {
     update_climate();
 }
 
-static void headless(int n, unsigned seed) {
+static void headless(int n, unsigned seed, const char *savefile) {
     new_game(seed);
     update_climate();
     int every = n / 20 ? n / 20 : 1;
@@ -1260,14 +1584,15 @@ static void headless(int n, unsigned seed) {
         if (i % every == 0) { int land = 0, green = 0, hh = 0, cc = 0; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (elev[y][x] > 0) { land++; if (life[y][x] > 0.1) green++; if (herb[y][x] > .05) hh++; if (carn[y][x] > .05) cc++; } int tr = 0; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (elev[y][x] > 0 && psp[y][x] >= 0 && life[y][x] > 0.1 && sp[psp[y][x]].size >= 0.7) tr++; printf("    land %d green %d trees %d herb %d carn %d\n", land, green, tr, hh, cc); }
         step();
     }
+    if (savefile) { const char *e = save_game(savefile); printf("%s %s\n", e ? "save failed:" : "saved", e ? e : savefile); }
     int kinds[5] = {0};
     for (int i = 0; i < nsp; i++) if (sp[i].used && sp[i].alive) kinds[sp[i].kind]++;
     { double mx = 0, sum = 0; int np = 0; for (int i = 0; i < nsp; i++) if (sp[i].used && sp[i].alive && sp[i].kind == K_PLANT) { np++; sum += sp[i].size; if (sp[i].size > mx) mx = sp[i].size; } printf("plants %d mean size %.2f max %.2f\n", np, np ? sum / np : 0, mx); }
     printf("alive: microbe %d plant %d herb %d carn %d sapient %d\n", kinds[0], kinds[1], kinds[2], kinds[3], kinds[4]);
-    for (int i = 0; i < MAXNAT; i++)
-        if (nat[i].used) printf("  %-24s %s tech %.1f pop %.1f cells %d agg %.2f sci %.2f won %d lost %d\n", nat[i].name,
+    for (int i = 0; i < nnats; i++)
+        if (nat[i].used) printf("  %-24s %s tech %.1f pop %.1f cells %d agg %.2f sci %.2f won %d lost %d nukes %d raised %d sunk %d\n", nat[i].name,
                                 nat[i].active ? "active" : "fallen", nat[i].tech, nat[i].pop, nat[i].cells, nat[i].agg,
-                                nat[i].sci, nat[i].conquests, nat[i].losses);
+                                nat[i].sci, nat[i].conquests, nat[i].losses, nat[i].nukes, nat[i].reclaimed, nat[i].flooded);
     int shown = 0;
     for (int i = 0; i < nsp && shown < 8; i++)
         if (sp[i].used && sp[i].alive && sp[i].ncells > 5) { printf("  %-26s %-24s %-9s %d cells\n", sp[i].common, sp[i].latin, kind_name[sp[i].kind], sp[i].ncells); shown++; }
@@ -1275,6 +1600,10 @@ static void headless(int n, unsigned seed) {
 
 int main(int argc, char **argv) {
     unsigned seed = (unsigned)time(NULL);
+    if (argc >= 2 && !strcmp(argv[1], "--version")) {
+        printf("TermEarth " VERSION "\n");
+        return 0;
+    }
     if (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
         printf("TermEarth - a terminal SimEarth-style planet simulator\n"
                "Created by Luke Brooks\n\n"
@@ -1282,7 +1611,8 @@ int main(int argc, char **argv) {
                "       simearth FILE.sav        resume a saved game\n"
                "       simearth --info FILE.sav print a summary of a save\n"
                "       simearth --test N [seed] run N ticks headless and print a summary\n"
-               "       simearth -h, --help      show this help\n\n"
+               "       simearth -h, --help      show this help\n"
+               "       simearth --version       show the version\n\n"
                "Seed life in a warm ocean and steer the planet from microbes to plants,\n"
                "animals and rival civilizations. Reach tech 100 to win.\n\n"
                "Controls:\n"
@@ -1290,14 +1620,14 @@ int main(int argc, char **argv) {
                "  Enter / x       use tool           Tab      cycle map view\n"
                "  Space           pause              - / +    slower / faster\n"
                "  .               single step        i        cycle info layer\n"
-               "  s               species log        c        nations list\n"
+               "  s               species log        n        nations list\n"
                "  w               save game (.sav)   o        open a saved game\n"
-               "  n               new world          q        quit\n"
+               "  q               quit\n"
                "  mouse click     pick a tool or move the cursor\n");
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "--test")) {
-        headless(atoi(argv[2]), argc > 3 ? (unsigned)atoi(argv[3]) : 1);
+        headless(atoi(argv[2]), argc > 3 ? (unsigned)atoi(argv[3]) : 1, argc > 4 ? argv[4] : NULL);
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "--info")) {
@@ -1357,7 +1687,7 @@ int main(int argc, char **argv) {
         case KEY_LEFT: case 'h': cx = wrapx(cx - 1); info_sel = 0; break;
         case KEY_RIGHT: case 'l': cx = wrapx(cx + 1); info_sel = 0; break;
         case 'i': info_sel++; break;
-        case 's': case 'c': {
+        case 's': case 'n': {
             if (c == 's') show_species(); else show_nations();
             int nw, nh; calc_dims(&nw, &nh); resize_world(nw, nh);
             break;
@@ -1367,7 +1697,6 @@ int main(int argc, char **argv) {
         case '+': case '=': if (speed < 5) speed++; break;
         case '-': case '_': if (speed > 1) speed--; break;
         case '.': step(); break;
-        case 'n': new_game((unsigned)time(NULL)); update_climate(); break;
         case 'w': case 'o': {
             char path[256];
             snprintf(path, sizeof path, "%s", save_path[0] ? save_path : "termearth.sav");
