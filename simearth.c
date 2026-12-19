@@ -15,7 +15,7 @@
 #include <math.h>
 #include <time.h>
 
-#define VERSION "0.0.4"
+#define VERSION "0.0.5"
 #define MAXW 400
 #define MAXH 120
 #define PW 22   /* tools panel width */
@@ -89,7 +89,8 @@ static struct {
     double lum, co2, o2, evo, tech, energy, winter;   /* winter: nuclear-winter cooling in C */
     int nukes;
     double avg_temp, biomass, pop, ice;
-    int stage, won, sapient, nalive, nextinct, nnat;
+    int stage, won, sapient, nalive, nextinct, nnat, victor, celebrate;   /* victor: nation that won; celebrate: show the victory box */
+    double space;      /* furthest space-programme progress among living nations */
     long tick;
     char msg[160];
 } G;
@@ -100,11 +101,22 @@ static int wrapx(int x) { return (x % W + W) % W; }
 static int clampy(int y) { return y < 0 ? 0 : y >= H ? H - 1 : y; }
 static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+/* history of the yellow status messages, for the message log screen (not saved) */
+#define LOGMAX 600
+static struct { double age; int civ; char text[160]; } mlog[LOGMAX];
+static int mlog_n = 0, mlog_next = 0;
+
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void say(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     vsnprintf(G.msg, sizeof G.msg, fmt, ap);
     va_end(ap);
+    int last = (mlog_next + LOGMAX - 1) % LOGMAX;
+    if (mlog_n && !strcmp(mlog[last].text, G.msg)) return;          /* don't repeat the same line back to back */
+    mlog[mlog_next].age = G.age; mlog[mlog_next].civ = G.stage == ST_CIV;
+    snprintf(mlog[mlog_next].text, sizeof mlog[mlog_next].text, "%s", G.msg);
+    mlog_next = (mlog_next + 1) % LOGMAX;
+    if (mlog_n < LOGMAX) mlog_n++;
 }
 static void appendf(char *buf, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void appendf(char *buf, size_t n, const char *fmt, ...) {
@@ -113,6 +125,18 @@ static void appendf(char *buf, size_t n, const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     vsnprintf(buf + l, n - l, fmt, ap);
     va_end(ap);
+}
+/* whole number with thousands separators: 1234567 -> "1,234,567" */
+static const char *commas(double v, char *buf, size_t n) {
+    char t[40]; snprintf(t, sizeof t, "%.0f", v);
+    const char *d = t; size_t len = strlen(t), o = 0;
+    if (*d == '-') { if (o + 1 < n) buf[o++] = *d; d++; len--; }
+    for (size_t i = 0; i < len && o + 2 < n; i++) {
+        if (i && (len - i) % 3 == 0) buf[o++] = ',';
+        buf[o++] = d[i];
+    }
+    buf[o] = 0;
+    return buf;
 }
 static unsigned hash_str(const char *s) { unsigned h = 5381; while (*s) h = h * 33 + (unsigned char)*s++; return h; }
 
@@ -159,6 +183,7 @@ static void new_game(unsigned seed) {
     memset(psp, 0xff, sizeof psp); memset(hsp, 0xff, sizeof hsp);
     memset(csp, 0xff, sizeof csp); memset(civo, 0xff, sizeof civo);
     memset(sp, 0, sizeof sp); if (nat) memset(nat, 0, sizeof *nat * natcap); nnats = 0; nsp = 0;
+    mlog_n = mlog_next = 0;
     gen_terrain();
     G.age = 1000; G.lum = 0.8; G.co2 = 2500; G.o2 = 0; G.energy = 60;
     G.avg_temp = 10; G.sapient = -1;
@@ -706,7 +731,7 @@ static void secede(int o) {
     say("%s breaks away from %s!", nat[id].name, nat[o].name);
 }
 
-static int era_of(double tech) { return tech < 10 ? 0 : tech < 30 ? 1 : tech < 60 ? 2 : tech < 100 ? 3 : 4; }
+static int era_of(double tech) { return tech < 10 ? 0 : tech < 30 ? 1 : tech < 60 ? 2 : 3; }
 
 static int try_found(double min_life, int spacing) {
     for (int t = 0; t < 300; t++) {
@@ -1108,7 +1133,11 @@ static void nation_actions(int i) {
         N->space = (float)fmin(100, N->space + (0.08 + N->pop * 0.01) * N->sci);
         if (old < 25 && N->space >= 25) say("%s launches its first satellite.", N->name);
         if (old < 60 && N->space >= 60) say("%s builds an orbital station and can now deflect asteroids.", N->name);
-        if (N->space >= 100) { N->orbital = 1; say("%s founds self-sufficient orbital habitats.", N->name); }
+        if (N->space >= 100) {
+            N->orbital = 1;
+            if (!G.won) { G.won = 1; G.victor = i; G.celebrate = 1; say("%s founds orbital habitats and reaches the stars! YOU WIN!", N->name); }
+            else say("%s founds self-sufficient orbital habitats.", N->name);
+        }
     }
 
     /* nuclear interception network */
@@ -1194,7 +1223,7 @@ static void update_nations(void) {
                 pop[civo[y][x]] += civ[y][x]; cells[civo[y][x]]++;
             }
         }
-    int active = 0; double best = 0, total = 0;
+    int active = 0; double best = 0, total = 0, bestspace = 0;
     for (int i = 0; i < n0; i++) {
         Nation *N = &nat[i];
         if (!N->active) continue;
@@ -1225,9 +1254,9 @@ static void update_nations(void) {
         if (N->tech > 35) G.co2 += (N->tech - 35) * N->pop * 0.0015 * N->green;      /* emissions */
         active++; total += N->pop;
         if (N->tech > best) best = N->tech;
-        if (N->tech >= 100 && !G.won) { G.won = 1; say("%s reaches the stars! YOU WIN! (keep playing if you like)", N->name); }
+        if (N->space > bestspace) bestspace = N->space;
     }
-    G.nnat = active; G.pop = total; G.tech = best;
+    G.nnat = active; G.pop = total; G.tech = best; G.space = bestspace;
     for (int i = 0; i < n0; i++) if (nat[i].active) { nation_powers(i); if (nat[i].active) nation_actions(i); }
     for (int i = 0; i < n0; i++)                        /* big nations can fracture */
         if (nat[i].active && nat[i].cells >= 40 && frand() < 0.003) secede(i);
@@ -1432,7 +1461,8 @@ static void describe_species(const Species *s, double amt, int spec, char *out, 
     if (s->kind == K_PLANT && s->hab != HB_WATER) appendf(out, n, "\n* Ground: %s", moist_word(s->opt_m));
     appendf(out, n, "\n* Tolerance: %s", s->tol < 17 ? "narrow specialist" : s->tol > 28 ? "adaptable generalist" : "average");
     if (s->parent_name[0]) appendf(out, n, "\n* Evolved from: %s", s->parent_name);
-    appendf(out, n, "\n* First appeared: %.0f %s", s->born, s->born_civ ? "years" : "Myr");
+    char bb[32];
+    appendf(out, n, "\n* First appeared: %s %s", commas(s->born, bb, sizeof bb), s->born_civ ? "years" : "Myr");
     appendf(out, n, "\n* Range: %d cells (%.0f%% of world)", s->ncells, s->ncells * 100.0 / (W * H));
     appendf(out, n, "\n* Local abundance: %s", dens_word(amt));
     if (s->how && s->owner >= 0 && s->owner < nnats)
@@ -1448,7 +1478,7 @@ static void describe_nation(const Nation *N, double amt, int spec, char *out, si
         "Glittering networks of cities, wires and satellites cover the land. Knowledge doubles within a generation.",
         "Orbital docks and launch gantries gleam. This people has outgrown the cradle and looks to the stars."};
     out[0] = 0;
-    appendf(out, n, "%s", ct[era_of(N->tech)]);
+    appendf(out, n, "%s", ct[N->space >= 60 ? 4 : era_of(N->tech)]);      /* the orbital era needs an orbital station */
     appendf(out, n, " They are %s, %s and %s.",
             N->agg > 0.66 ? "warlike" : N->agg < 0.33 ? "peaceful" : "wary",
             N->sci > 1.2 ? "scholarly" : N->sci < 0.9 ? "traditional" : "inventive",
@@ -1671,7 +1701,7 @@ static void draw(int view, int cy, int cx, int tool, int paused, int speed) {
     erase();
     attron(A_REVERSE | COLOR_PAIR(C_UI));
     mvhline(0, 0, ' ', COLS);
-    mvprintw(0, 1, "TermEarth | [Tab] View: %s | [Space] %s | [-/+] Speed x%d | [s] Species [n] Nations [i] Layer | [w] Save [o] Open | [q] Quit",
+    mvprintw(0, 1, "TermEarth | [Tab] View: %s | [Space] %s | [-/+] Speed x%d | [s] Species [n] Nations [m] Log [i] Layer | [w] Save [o] Open | [q] Quit",
              view_name[view], paused ? "Resume" : "Pause", speed);
     attroff(A_REVERSE | COLOR_PAIR(C_UI));
     attron(COLOR_PAIR(C_UI));
@@ -1703,11 +1733,12 @@ static void draw(int view, int cy, int cx, int tool, int paused, int speed) {
     draw_infobox(view, cy, cx);
     int r = H + 1;
     attron(COLOR_PAIR(C_UI));
-    mvprintw(r++, PW, "%s %.0f%s | %s | Temp %.1fC | CO2 %.0f | O2 %.1f%% | Life %.0f%% | Ice %.0f%%",
-             G.stage == ST_CIV ? "Year" : "Age", G.age, G.stage == ST_CIV ? "" : " Myr",
+    char agebuf[32]; commas(G.age, agebuf, sizeof agebuf);
+    mvprintw(r++, PW, "%s %s%s | %s | Temp %.1fC | CO2 %.0f | O2 %.1f%% | Life %.0f%% | Ice %.0f%%",
+             G.stage == ST_CIV ? "Year" : "Age", agebuf, G.stage == ST_CIV ? "" : " Myr",
              stage_name[G.stage], G.avg_temp, G.co2, G.o2, G.biomass * 100, G.ice * 100);
-    mvprintw(r++, PW, "Evo %.0f | Best tech %.1f/100 | Pop %.1f | %s%s",
-             G.evo, G.tech, G.pop, paused ? "PAUSED" : "running", "");
+    mvprintw(r++, PW, "Evo %.0f | Best tech %.1f | Space %.0f%% | Pop %.1f | %s",
+             G.evo, G.tech, G.space, G.pop, paused ? "PAUSED" : "running");
     if (G.winter > 1) { attron(COLOR_PAIR(C_WARN)); printw(" | Nuclear winter -%.0fC (%d nukes)", G.winter, G.nukes); attroff(COLOR_PAIR(C_WARN)); }
     attroff(COLOR_PAIR(C_UI));
     mvprintw(r++, PW, "(%d,%d) %s elev %.0f temp %.1fC moist %.2f", cx, cy, biome_name[biome[cy][cx]],
@@ -1725,9 +1756,12 @@ typedef struct {
     const char *const *keys; int nkeys;       /* sortable columns */
     int key, rev;                             /* current choice; remembered between openings */
     int (*build)(int key, int rev, char (**out)[120]);   /* returns row count, rows are malloc'd */
+    int self;                                 /* the key that opens this list; pressing it again closes it */
 } ListView;
 
-static void list_overlay(ListView *v) {
+/* Returns 0 when closed, or the key ('s', 'n' or 'm') of another list the player asked to jump to. */
+static int list_overlay(ListView *v) {
+    int next = 0;
     char (*lines)[120] = NULL;
     int n = 0, top = 0, dirty = 1;
     timeout(-1);
@@ -1743,10 +1777,11 @@ static void list_overlay(ListView *v) {
         attroff(A_REVERSE | COLOR_PAIR(C_UI));
         attron(A_BOLD); mvprintw(1, 1, "%.*s", COLS - 2, v->header); attroff(A_BOLD);
         for (int i = 0; i < rows && top + i < n; i++) mvprintw(2 + i, 1, "%.*s", COLS - 2, lines[top + i]);
-        mvprintw(LINES - 1, 1, "o/Tab next sort, O prev sort, r reverse | Up/Down, PgUp/PgDn scroll | q or Backspace closes (%d entries)", n);
+        mvprintw(LINES - 1, 1, "o/O sort, r reverse, PgUp/PgDn scroll, s/n/m switch list, q/Bksp close (%d)", n);
         refresh();
         int c = getch();
-        if (c == 'q' || c == 'Q' || c == 27 || c == 's' || c == 'n' || c == KEY_BACKSPACE || c == 127 || c == 8) break;
+        if (c == 's' || c == 'n' || c == 'm') { if (c != v->self) next = c; break; }      /* own key closes, others switch */
+        if (c == 'q' || c == 'Q' || c == 27 || c == KEY_BACKSPACE || c == 127 || c == 8) break;
         if (c == KEY_UP || c == 'k') top--;
         else if (c == KEY_DOWN || c == 'j') top++;
         else if (c == KEY_PPAGE) top -= rows;
@@ -1758,6 +1793,7 @@ static void list_overlay(ListView *v) {
         else if (c == 'r') { v->rev = !v->rev; dirty = 1; }
     }
     free(lines);
+    return next;
 }
 
 /* ---- species ---- */
@@ -1799,11 +1835,11 @@ static int build_species(int key, int rev, char (**out)[120]) {
     return n;
 }
 
-static void show_species(void) {
+static int show_species(void) {
     static const char *const keys[] = {"Status", "Name", "Kind", "Range", "Newest", "Latin name"};
     static ListView v = {"Species log", "Name                     Latin                    Kind       Status    Cells  Descended from",
-                         keys, 6, 0, 0, build_species};
-    list_overlay(&v);
+                         keys, 6, 0, 0, build_species, 's'};
+    return list_overlay(&v);
 }
 
 /* ---- nations ---- */
@@ -1852,11 +1888,52 @@ static int build_nations(int key, int rev, char (**out)[120]) {
     return n;
 }
 
-static void show_nations(void) {
+static int show_nations(void) {
     static const char *const keys[] = {"Status", "Name", "Tech", "Population", "Territory", "Aggression", "Conquests", "Newest"};
     static ListView v = {"Nations", "Name                               Status     Tech    Pop Cells  Agg  Sci Poll  Won/Lost",
-                         keys, 8, 0, 0, build_nations};
-    list_overlay(&v);
+                         keys, 8, 0, 0, build_nations, 'n'};
+    return list_overlay(&v);
+}
+
+/* ---- message log: time in a fixed column so every message starts at the same place ---- */
+#define LOG_COL 17
+
+static int build_messages(int key, int rev, char (**out)[120]) {
+    (void)key;
+    int avail = COLS - 2 - LOG_COL;
+    if (avail > 100) avail = 100;
+    if (avail < 20) avail = 20;
+    char (*lines)[120] = malloc(sizeof *lines * ((size_t)mlog_n * 4 + 1));
+    if (!lines) { *out = NULL; return 0; }
+    int n = 0;
+    for (int k = 0; k < mlog_n; k++) {
+        int e = rev ? (mlog_next - mlog_n + k + LOGMAX * 2) % LOGMAX : (mlog_next - 1 - k + LOGMAX * 2) % LOGMAX;    /* newest first */
+        char text[160], cur[120] = "", when[48];
+        snprintf(text, sizeof text, "%s", mlog[e].text);
+        char ab[32]; commas(mlog[e].age, ab, sizeof ab);
+        snprintf(when, sizeof when, "%11s %-3s", ab, mlog[e].civ ? "yr" : "Myr");
+        int first = 1, lines_made = 0;
+        char *save, *w = strtok_r(text, " ", &save);
+        while (w && lines_made < 4) {
+            if (cur[0] && (int)(strlen(cur) + 1 + strlen(w)) > avail) {
+                snprintf(lines[n++], 120, "%-17.16s%.100s", first ? when : "", cur);
+                first = 0; lines_made++; cur[0] = 0;
+            }
+            if (lines_made >= 4) break;
+            if (cur[0]) strncat(cur, " ", sizeof cur - strlen(cur) - 1);
+            strncat(cur, w, sizeof cur - strlen(cur) - 1);
+            w = strtok_r(NULL, " ", &save);
+        }
+        if (cur[0]) snprintf(lines[n++], 120, "%-17.16s%.100s", first ? when : "", cur);
+    }
+    *out = lines;
+    return n;
+}
+
+static int show_messages(void) {
+    static const char *const keys[] = {"Newest first"};
+    static ListView v = {"Message log", "When             Message", keys, 1, 0, 0, build_messages, 'm'};
+    return list_overlay(&v);
 }
 
 /* ================= save / load ================= */
@@ -1950,6 +2027,8 @@ static const char *load_game(const char *path) {
     }
     if (G.stage < 0 || G.stage > ST_CIV) G.stage = ST_BARREN;
     if (G.sapient >= nsp) G.sapient = -1;
+    mlog_n = mlog_next = 0;                      /* the log belongs to the world it was written in */
+    G.celebrate = 0;                             /* never replay a victory box from a file */
     update_climate();
     return NULL;
 }
@@ -2050,6 +2129,73 @@ static void headless(int n, unsigned seed, const char *savefile) {
         if (sp[i].used && sp[i].alive && sp[i].ncells > 5) { printf("  %-26s %-24s %-9s %d cells\n", sp[i].common, sp[i].latin, kind_name[sp[i].kind], sp[i].ncells); shown++; }
 }
 
+/* Victory box: pauses the game, centred, border in the winning nation's colour. Returns on Enter. */
+static void show_victory(int view, int cy, int cx, int tool, int speed) {
+    char body[900] = "", ab[32];
+    const char *nm = G.victor >= 0 && G.victor < nnats ? nat[G.victor].name : "A nation";
+    appendf(body, sizeof body, "The %s have founded self-sufficient habitats in orbit. Their people no longer depend on the world below: "
+            "a civilization born on this planet has reached the stars.\n", nm);
+    appendf(body, sizeof body, "You steered the planet from barren rock to this moment, in the year %s.\n", commas(G.age, ab, sizeof ab));
+    appendf(body, sizeof body, "The world carries on if you wish to keep playing.");
+    for (;;) {
+        draw(view, cy, cx, tool, 1, speed);
+        int rows, cols; getmaxyx(stdscr, rows, cols);
+        int bw = 58 < cols - 2 ? 58 : cols - 2, inner = bw - 4;
+        char lines[40][80]; int nl = 0;
+        char copy[900]; snprintf(copy, sizeof copy, "%s", body);
+        char *seg, *sv;
+        for (seg = strtok_r(copy, "\n", &sv); seg && nl < 30; seg = strtok_r(NULL, "\n", &sv)) {
+            if (nl) snprintf(lines[nl++], 80, "%s", "");
+            char cur[80] = "", *save, *w = strtok_r(seg, " ", &save);
+            while (w && nl < 30) {
+                if (cur[0] && (int)(strlen(cur) + 1 + strlen(w)) > inner) { snprintf(lines[nl++], 80, "%s", cur); cur[0] = 0; }
+                if (cur[0]) strncat(cur, " ", sizeof cur - strlen(cur) - 1);
+                strncat(cur, w, sizeof cur - strlen(cur) - 1);
+                w = strtok_r(NULL, " ", &save);
+            }
+            if (cur[0] && nl < 30) snprintf(lines[nl++], 80, "%s", cur);
+        }
+        int bh = nl + 6;                      /* border, title, rule, blank, body, blank, prompt, border */
+        if (bh > rows) bh = rows;
+        int y0 = (rows - bh) / 2, x0 = (cols - bw) / 2;
+        if (y0 < 0) y0 = 0;
+        if (x0 < 0) x0 = 0;
+        if (has_colors()) {
+            short fg = COLOR_WHITE, bg;
+            if (pair_content((short)(C_CIV0 + (G.victor < 0 ? 0 : G.victor) % 6), &fg, &bg) != OK || fg < 0 || fg == COLOR_BLACK) fg = COLOR_WHITE;
+            init_pair(C_BOX, fg, COLOR_BLACK); init_pair(C_BOXTXT, COLOR_WHITE, COLOR_BLACK);
+        }
+        attrset(COLOR_PAIR(C_BOX) | A_BOLD);
+        for (int y = 0; y < bh; y++) {
+            move(y0 + y, x0);
+            for (int x = 0; x < bw; x++) {
+                int top = y == 0, bot = y == bh - 1, sep = y == 2, l = x == 0, r = x == bw - 1;
+                chtype ch = ' ';
+                if (top && l) ch = ACS_ULCORNER; else if (top && r) ch = ACS_URCORNER;
+                else if (bot && l) ch = ACS_LLCORNER; else if (bot && r) ch = ACS_LRCORNER;
+                else if (sep && l) ch = ACS_LTEE; else if (sep && r) ch = ACS_RTEE;
+                else if (top || bot || sep) ch = ACS_HLINE;
+                else if (l || r) ch = ACS_VLINE;
+                addch(ch);
+            }
+        }
+        attrset(COLOR_PAIR(C_BOXTXT) | A_BOLD);
+        const char *title = "Congratulations!", *prompt = "Press ENTER to continue";
+        mvprintw(y0 + 1, x0 + (bw - (int)strlen(title)) / 2, "%s", title);
+        for (int i = 0; i < nl && 3 + i < bh - 3; i++) mvprintw(y0 + 4 + i - 1, x0 + 2, "%s", lines[i]);
+        mvprintw(y0 + bh - 2, x0 + (bw - (int)strlen(prompt)) / 2, "%s", prompt);
+        attrset(A_NORMAL);
+        refresh();
+        timeout(-1);
+        int c = getch();
+        if (c == '\n' || c == '\r' || c == KEY_ENTER) return;
+        if (c == KEY_RESIZE) {
+            int nw, nh; endwin(); refresh();
+            calc_dims(&nw, &nh); resize_world(nw, nh);
+        }
+    }
+}
+
 /* Modal "Are you sure?" dialog centred on the screen; returns 1 on yes. */
 static int confirm_quit(int view, int cy, int cx, int tool, int speed) {
     for (;;) {
@@ -2106,13 +2252,15 @@ int main(int argc, char **argv) {
                "       simearth -h, --help      show this help\n"
                "       simearth --version       show the version\n\n"
                "Seed life in a warm ocean and steer the planet from microbes to plants,\n"
-               "animals and rival civilizations. Reach tech 100 to win.\n\n"
+               "animals and rival civilizations. The first nation to found\n"
+               "orbital habitats wins.\n\n"
                "Controls:\n"
                "  arrows / hjkl   move cursor        1-7      select tool\n"
                "  Enter / x       use tool           Tab      cycle map view\n"
                "  Space           pause              - / +    slower / faster\n"
                "  .               single step        i        cycle info layer\n"
                "  s               species log        n        nations list\n"
+               "  m               message log\n"
                "  w               save game (.sav)   o        open a saved game\n"
                "  q               quit (asks to confirm)\n"
                "  mouse click     pick a tool or move the cursor\n");
@@ -2155,6 +2303,7 @@ int main(int argc, char **argv) {
     for (;;) {
         if (cy >= H) cy = H - 1;
         if (cx >= W) cx = W - 1;
+        if (G.celebrate) { G.celebrate = 0; paused = 1; show_victory(view, cy, cx, tool, speed); }
         draw(view, cy, cx, tool, paused, speed);
         static const int delay[] = {0, 1000, 500, 250, 120, 50};
         timeout(paused ? -1 : delay[speed]);
@@ -2181,8 +2330,9 @@ int main(int argc, char **argv) {
         case KEY_LEFT: case 'h': cx = wrapx(cx - 1); info_sel = 0; break;
         case KEY_RIGHT: case 'l': cx = wrapx(cx + 1); info_sel = 0; break;
         case 'i': info_sel++; break;
-        case 's': case 'n': {
-            if (c == 's') show_species(); else show_nations();
+        case 's': case 'n': case 'm': {
+            int k = c;                                   /* lists can hand over to one another */
+            while (k) k = k == 's' ? show_species() : k == 'n' ? show_nations() : show_messages();
             int nw, nh; calc_dims(&nw, &nh); resize_world(nw, nh);
             break;
         }

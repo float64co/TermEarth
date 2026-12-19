@@ -16,7 +16,7 @@ TermEarth is a terminal planet simulator written in C with ncurses. You start wi
 - **Info boxes:** park the cursor on any life or nation and a box attached to the cursor describes it.
 - **Species log and nations list:** scrolling full-screen lists, including extinct species and their ancestry. Both can be re-sorted on the fly by several columns, forwards or backwards.
 - **Save and resume:** write the whole game to a `.sav` file and pick it up later, even in a different sized terminal.
-- **Goal:** lead a nation to tech 100 and reach the stars.
+- **Goal:** keep a nation alive and thriving until it founds orbital habitats and reaches the stars.
 
 ## Build and run
 
@@ -52,6 +52,7 @@ A headless mode runs the simulation without the UI and prints a summary, which i
 | `i` | Cycle which layer the info box shows |
 | `s` | Species log |
 | `n` | Nations list |
+| `m` | Message log (the yellow status messages, newest first) |
 | `w` | Save the game (prompts for a file name) |
 | `o` | Open a saved game |
 | `q` | Quit (asks "Are you sure? (y/n)" and pauses) |
@@ -114,7 +115,7 @@ Nations unlock powers as their tech rises. Some depend on temperament: aggressiv
 | 70 | **Land reclamation:** raises shallow sea as new land. **Engineered plagues** (aggressive nations) can be unleashed on a rival, with a chance of blowback. |
 | 72 | **Invasive species** (aggressive nations): releases a hardy engineered pest in enemy land, where it eats away at their settlements. |
 | 75 | **Weather weapons** (aggressive nations): droughts, hurricanes and blizzards on enemy land. |
-| 78 | **Space programme:** satellites, then an orbital station that can deflect asteroids, then self-sufficient orbital habitats. A nation in orbit survives the loss of its homeland and may resettle it later. |
+| 78 | **Space programme:** satellites, then an orbital station that can deflect asteroids, then self-sufficient orbital habitats. **The first nation to found them wins the game**: play pauses and a congratulations box appears (press Enter to carry on). A nation in orbit survives the loss of its homeland and may resettle it later. |
 | 80 | **Coastal flooding** (aggressive nations): sinks enemy coasts. |
 | 82 | **Deliberate extinction:** purges a rival's invasive pest, or (for industrial nations) wipes out a predator. Species sheltered in a reserve survive. |
 | 85 | **Nuclear interception:** a missile-defence network that shoots down incoming nukes, and covers its allies at a lower rate. |
