@@ -15,7 +15,7 @@
 #include <math.h>
 #include <time.h>
 
-#define VERSION "0.0.1"
+#define VERSION "0.0.2"
 #define MAXW 400
 #define MAXH 120
 #define PW 22   /* tools panel width */
@@ -1086,17 +1086,19 @@ static void describe_nation(const Nation *N, double amt, char *out, size_t n) {
             N->sci > 1.2 ? "scholarly" : N->sci < 0.9 ? "traditional" : "inventive",
             N->green < 0.7 ? "reverent of nature" : N->green > 1.2 ? "heavily industrial" : "pragmatic");
     if (G.sapient >= 0) appendf(out, n, " A people of the %s.", sp[G.sapient].common);
-    if (N->tech >= TECH_CLIMATE) {
-        appendf(out, n, " Powers: climate control");
-        if (N->tech >= TECH_LAND) appendf(out, n, ", land reclamation");
-        if (N->tech >= TECH_FLOOD && N->agg > 0.5) appendf(out, n, ", coastal flooding");
-        if (N->tech >= TECH_NUKES && N->agg > 0.3) appendf(out, n, ", nuclear arms");
-        appendf(out, n, ".");
-        if (N->nukes || N->reclaimed || N->flooded)
-            appendf(out, n, " Record: %d nukes launched, %d cells raised, %d enemy cells sunk.", N->nukes, N->reclaimed, N->flooded);
-    }
-    appendf(out, n, " Population %.0f, tech %.0f, %d regions, %d conquests, %d losses. Local density %s.",
-            N->pop, N->tech, N->cells, N->conquests, N->losses, dens_word(amt));
+    appendf(out, n, "\n* Population: %.0f", N->pop);
+    appendf(out, n, "\n* Tech level: %.0f", N->tech);
+    appendf(out, n, "\n* Regions held: %d", N->cells);
+    appendf(out, n, "\n* Conquests: %d, losses: %d", N->conquests, N->losses);
+    appendf(out, n, "\n* Local density: %s", dens_word(amt));
+    if (N->tech < TECH_CLIMATE) appendf(out, n, "\n* Powers: none yet");
+    if (N->tech >= TECH_CLIMATE) appendf(out, n, "\n* Power: climate control");
+    if (N->tech >= TECH_LAND) appendf(out, n, "\n* Power: land reclamation");
+    if (N->tech >= TECH_FLOOD && N->agg > 0.5) appendf(out, n, "\n* Power: coastal flooding");
+    if (N->tech >= TECH_NUKES && N->agg > 0.3) appendf(out, n, "\n* Power: nuclear arms");
+    if (N->nukes) appendf(out, n, "\n* Nukes launched: %d", N->nukes);
+    if (N->reclaimed) appendf(out, n, "\n* Cells raised from sea: %d", N->reclaimed);
+    if (N->flooded) appendf(out, n, "\n* Enemy cells sunk: %d", N->flooded);
 }
 
 /* ================= rendering ================= */
@@ -1196,22 +1198,33 @@ static void draw_infobox(int view, int cy, int cx) {
     char title[80], para[1100];
     if (L.type == 0) { snprintf(title, sizeof title, "%s", nat[L.idx].name); describe_nation(&nat[L.idx], L.amt, para, sizeof para); }
     else { snprintf(title, sizeof title, "%s", sp[L.idx].common); describe_species(&sp[L.idx], L.amt, para, sizeof para); }
-    appendf(para, sizeof para, " (%s)", L.type == 0 ? "nation" : L.type == 3 ? kind_name[sp[L.idx].kind] : kind_name[sp[L.idx].kind]);
+    if (L.type != 0) appendf(para, sizeof para, " (%s)", kind_name[sp[L.idx].kind]);
 
     int bw = 48;
     if (bw > W - 2) bw = W - 2;
     if (bw < 16) return;
     int inner = bw - 4;
-    char lines[30][80]; int nl = 0;
-    char *save, *w = strtok_r(para, " ", &save);
-    char cur[80] = "";
-    while (w && nl < 26) {
-        if (cur[0] && (int)(strlen(cur) + 1 + strlen(w)) > inner) { snprintf(lines[nl++], 80, "%s", cur); cur[0] = 0; }
-        if (cur[0]) strncat(cur, " ", sizeof cur - strlen(cur) - 1);
-        strncat(cur, w, sizeof cur - strlen(cur) - 1);
-        w = strtok_r(NULL, " ", &save);
+    char lines[40][80]; int nl = 0;
+    char *seg, *sp_save;
+    for (seg = strtok_r(para, "\n", &sp_save); seg && nl < 30; seg = strtok_r(NULL, "\n", &sp_save)) {
+        int bullet = seg[0] == '*' && seg[1] == ' ';
+        if (bullet) seg += 2;
+        const char *first = bullet ? "- " : "", *cont = bullet ? "  " : "";
+        char cur[80]; snprintf(cur, sizeof cur, "%s", first);
+        int fresh = 1;
+        char *save, *w = strtok_r(seg, " ", &save);
+        while (w && nl < 30) {
+            if (!fresh && (int)(strlen(cur) + 1 + strlen(w)) > inner) {
+                snprintf(lines[nl++], 80, "%s", cur);
+                snprintf(cur, sizeof cur, "%s", cont); fresh = 1;
+            }
+            if (!fresh) strncat(cur, " ", sizeof cur - strlen(cur) - 1);
+            strncat(cur, w, sizeof cur - strlen(cur) - 1);
+            fresh = 0;
+            w = strtok_r(NULL, " ", &save);
+        }
+        if (!fresh && nl < 30) snprintf(lines[nl++], 80, "%s", cur);
     }
-    if (cur[0] && nl < 27) snprintf(lines[nl++], 80, "%s", cur);
     if (nly > 1) { snprintf(lines[nl++], 80, "[i] layer %d/%d", info_sel + 1, nly); }
     int bh = nl + 4;
     if (bh > H) return;
@@ -1598,6 +1611,46 @@ static void headless(int n, unsigned seed, const char *savefile) {
         if (sp[i].used && sp[i].alive && sp[i].ncells > 5) { printf("  %-26s %-24s %-9s %d cells\n", sp[i].common, sp[i].latin, kind_name[sp[i].kind], sp[i].ncells); shown++; }
 }
 
+/* Modal "Are you sure?" dialog centred on the screen; returns 1 on yes. */
+static int confirm_quit(int view, int cy, int cx, int tool, int speed) {
+    for (;;) {
+        draw(view, cy, cx, tool, 1, speed);
+        int rows, cols; getmaxyx(stdscr, rows, cols);
+        const char *msg = "Are you sure? (y/n)";
+        int bw = (int)strlen(msg) + 6, bh = 5;
+        int y0 = (rows - bh) / 2, x0 = (cols - bw) / 2;
+        if (y0 < 0) y0 = 0;
+        if (x0 < 0) x0 = 0;
+        attrset(A_NORMAL);
+        for (int y = 0; y < bh; y++) {
+            move(y0 + y, x0);
+            for (int x = 0; x < bw; x++) {
+                int top = y == 0, bot = y == bh - 1, l = x == 0, r = x == bw - 1;
+                chtype ch = ' ';
+                if (top && l) ch = ACS_ULCORNER;
+                else if (top && r) ch = ACS_URCORNER;
+                else if (bot && l) ch = ACS_LLCORNER;
+                else if (bot && r) ch = ACS_LRCORNER;
+                else if (top || bot) ch = ACS_HLINE;
+                else if (l || r) ch = ACS_VLINE;
+                addch(ch);
+            }
+        }
+        attrset(A_BOLD);
+        mvaddstr(y0 + 2, x0 + 3, msg);
+        attrset(A_NORMAL);
+        refresh();
+        timeout(-1);
+        int c = getch();
+        if (c == 'y' || c == 'Y') return 1;
+        if (c == 'n' || c == 'N' || c == 27 || c == 'q' || c == 'Q') return 0;
+        if (c == KEY_RESIZE) {
+            int nw, nh; endwin(); refresh();
+            calc_dims(&nw, &nh); resize_world(nw, nh);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     unsigned seed = (unsigned)time(NULL);
     if (argc >= 2 && !strcmp(argv[1], "--version")) {
@@ -1622,7 +1675,7 @@ int main(int argc, char **argv) {
                "  .               single step        i        cycle info layer\n"
                "  s               species log        n        nations list\n"
                "  w               save game (.sav)   o        open a saved game\n"
-               "  q               quit\n"
+               "  q               quit (asks to confirm)\n"
                "  mouse click     pick a tool or move the cursor\n");
         return 0;
     }
@@ -1668,7 +1721,9 @@ int main(int argc, char **argv) {
         timeout(paused ? -1 : delay[speed]);
         int c = getch();
         switch (c) {
-        case 'q': case 'Q': endwin(); return 0;
+        case 'q': case 'Q':
+            if (confirm_quit(view, cy, cx, tool, speed)) { endwin(); return 0; }
+            break;
         case KEY_RESIZE: {
             int nw, nh; endwin(); refresh();
             calc_dims(&nw, &nh); resize_world(nw, nh);

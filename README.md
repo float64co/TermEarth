@@ -51,7 +51,7 @@ A headless mode runs the simulation without the UI and prints a summary, which i
 | `n` | Nations list |
 | `w` | Save the game (prompts for a file name) |
 | `o` | Open a saved game |
-| `q` | Quit |
+| `q` | Quit (asks "Are you sure? (y/n)" and pauses) |
 
 The mouse works too: click a tool to select it, or click the map to move the cursor.
 
