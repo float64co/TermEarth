@@ -1061,15 +1061,14 @@ static void describe_species(const Species *s, double amt, char *out, size_t n) 
     const char *hab = s->hab == HB_WATER ? "aquatic" : s->hab == HB_LAND ? "land" : "ubiquitous";
     out[0] = 0;
     appendf(out, n, "%s", intro[s->kind][hash_str(s->latin) % 3]);
-    appendf(out, n, " A %s %s %s of %s climates", size_word(s->size), hab, kind_name[s->kind], climate_word(s->opt_t));
-    if (s->kind == K_PLANT && s->hab != HB_WATER) appendf(out, n, " and %s ground", moist_word(s->opt_m));
-    appendf(out, n, ".");
-    if (s->tol < 17) appendf(out, n, " A narrow specialist.");
-    else if (s->tol > 28) appendf(out, n, " An adaptable generalist.");
-    if (s->parent_name[0]) appendf(out, n, " Evolved from the %s.", s->parent_name);
-    appendf(out, n, " First appeared at %.0f %s.", s->born, s->born_civ ? "years" : "Myr");
-    appendf(out, n, " Range: %d cells (%.0f%% of the world); local abundance %s.",
-            s->ncells, s->ncells * 100.0 / (W * H), dens_word(amt));
+    appendf(out, n, "\n* Type: %s %s %s", size_word(s->size), hab, kind_name[s->kind]);
+    appendf(out, n, "\n* Climate: %s", climate_word(s->opt_t));
+    if (s->kind == K_PLANT && s->hab != HB_WATER) appendf(out, n, "\n* Ground: %s", moist_word(s->opt_m));
+    appendf(out, n, "\n* Tolerance: %s", s->tol < 17 ? "narrow specialist" : s->tol > 28 ? "adaptable generalist" : "average");
+    if (s->parent_name[0]) appendf(out, n, "\n* Evolved from: %s", s->parent_name);
+    appendf(out, n, "\n* First appeared: %.0f %s", s->born, s->born_civ ? "years" : "Myr");
+    appendf(out, n, "\n* Range: %d cells (%.0f%% of world)", s->ncells, s->ncells * 100.0 / (W * H));
+    appendf(out, n, "\n* Local abundance: %s", dens_word(amt));
 }
 
 static void describe_nation(const Nation *N, double amt, char *out, size_t n) {
@@ -1198,7 +1197,6 @@ static void draw_infobox(int view, int cy, int cx) {
     char title[80], para[1100];
     if (L.type == 0) { snprintf(title, sizeof title, "%s", nat[L.idx].name); describe_nation(&nat[L.idx], L.amt, para, sizeof para); }
     else { snprintf(title, sizeof title, "%s", sp[L.idx].common); describe_species(&sp[L.idx], L.amt, para, sizeof para); }
-    if (L.type != 0) appendf(para, sizeof para, " (%s)", kind_name[sp[L.idx].kind]);
 
     int bw = 48;
     if (bw > W - 2) bw = W - 2;
