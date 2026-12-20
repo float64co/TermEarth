@@ -24,12 +24,12 @@ Requires a C compiler, `make` and the ncurses development package (for example `
 
 ```
 make
-./simearth            # random world
-./simearth 7          # a specific world seed
-./simearth game.sav   # resume a saved game
-./simearth --help     # usage and controls
-./simearth --version  # print the version
-./simearth --info game.sav   # print a one-line summary of a save
+./termearth            # random world
+./termearth 7          # a specific world seed
+./termearth game.sav   # resume a saved game
+./termearth --help     # usage and controls
+./termearth --version  # print the version
+./termearth --info game.sav   # print a one-line summary of a save
 ```
 
 To install it, run `sudo make install` (it goes to `/usr/local/bin`). Use `make install PREFIX=$HOME/.local` to install into your home directory instead, and `make uninstall` with the same prefix to remove it. `DESTDIR` is supported for packaging.
@@ -37,7 +37,7 @@ To install it, run `sudo make install` (it goes to `/usr/local/bin`). Use `make 
 A headless mode runs the simulation without the UI and prints a summary, which is handy for tuning:
 
 ```
-./simearth --test 2500 3     # 2500 ticks on seed 3
+./termearth --test 2500 3     # 2500 ticks on seed 3
 ```
 
 ## Controls
@@ -70,7 +70,7 @@ Inside either list, `o` or Tab picks the next sort column, `O` the previous one,
 
 ## Saving and resuming
 
-Press `w` to save. The prompt shows the current file name (default `termearth.sav`); press Enter to accept it, type another name, or press Esc to cancel. A `.sav` extension is added if you leave it off. Press `o` to open a save, or start the game with `./simearth game.sav`.
+Press `w` to save. The prompt shows the current file name (default `termearth.sav`); press Enter to accept it, type another name, or press Esc to cancel. A `.sav` extension is added if you leave it off. Press `o` to open a save, or start the game with `./termearth game.sav`.
 
 If your terminal is a different size when you resume, the world is resampled to fit. Saves are written to a temporary file and then renamed, so a failed write never destroys your previous save. Damaged, truncated or foreign files are rejected with an error message rather than loaded. Save files are binary and tied to the version that wrote them (saves from earlier versions are rejected).
 

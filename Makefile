@@ -4,17 +4,17 @@ BINDIR ?= $(PREFIX)/bin
 
 .PHONY: all install uninstall clean
 
-all: simearth
+all: termearth
 
-simearth: simearth.c
-	$(CC) $(CFLAGS) -o $@ simearth.c -lncurses -lm
+termearth: termearth.c
+	$(CC) $(CFLAGS) -o $@ termearth.c -lncurses -lm
 
-install: simearth
+install: termearth
 	install -d $(DESTDIR)$(BINDIR)
-	install -m 755 simearth $(DESTDIR)$(BINDIR)/simearth
+	install -m 755 termearth $(DESTDIR)$(BINDIR)/termearth
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/simearth
+	rm -f $(DESTDIR)$(BINDIR)/termearth
 
 clean:
-	rm -f simearth
+	rm -f termearth simearth

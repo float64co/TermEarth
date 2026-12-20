@@ -1,6 +1,6 @@
 /*
  * TermEarth - a terminal SimEarth-style planet simulator.
- * Build:  make     Run: ./simearth [seed]     Headless test: ./simearth --test N [seed]
+ * Build:  make     Run: ./termearth [seed]     Headless test: ./termearth --test N [seed]
  *
  * Life is simulated as species: every cell holds up to three trophic layers
  * (producers, herbivores, carnivores), each with its own species. Species mutate,
@@ -2271,12 +2271,12 @@ int main(int argc, char **argv) {
     if (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
         printf("TermEarth - a terminal SimEarth-style planet simulator\n"
                "Created by Luke Brooks\n\n"
-               "Usage: simearth [seed]          start a game (optional world seed)\n"
-               "       simearth FILE.sav        resume a saved game\n"
-               "       simearth --info FILE.sav print a summary of a save\n"
-               "       simearth --test N [seed] run N ticks headless and print a summary\n"
-               "       simearth -h, --help      show this help\n"
-               "       simearth --version       show the version\n\n"
+               "Usage: termearth [seed]          start a game (optional world seed)\n"
+               "       termearth FILE.sav        resume a saved game\n"
+               "       termearth --info FILE.sav print a summary of a save\n"
+               "       termearth --test N [seed] run N ticks headless and print a summary\n"
+               "       termearth -h, --help      show this help\n"
+               "       termearth --version       show the version\n\n"
                "Seed life in a warm ocean and steer the planet from microbes to plants,\n"
                "animals and rival civilizations. The first nation to found\n"
                "orbital habitats wins.\n\n"
