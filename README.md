@@ -32,6 +32,8 @@ make
 ./simearth --info game.sav   # print a one-line summary of a save
 ```
 
+To install it, run `sudo make install` (it goes to `/usr/local/bin`). Use `make install PREFIX=$HOME/.local` to install into your home directory instead, and `make uninstall` with the same prefix to remove it. `DESTDIR` is supported for packaging.
+
 A headless mode runs the simulation without the UI and prints a summary, which is handy for tuning:
 
 ```
